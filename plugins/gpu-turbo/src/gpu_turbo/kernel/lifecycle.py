@@ -1,0 +1,118 @@
+import re
+
+from .capacity import retry_ceiling
+
+
+def scaled(mib, percent):
+    return (mib * percent + 99) // 100
+
+
+def profile_key(job):
+    if job["profile"] is not None:
+        return job["profile"]
+    return job["project"] + "/" + job["name"].rstrip("0123456789")
+
+
+def request_mib(job, profiles):
+    declared = job["res"]["vram_mib"]
+    if declared is not None or job["res"]["exclusive"]:
+        return declared
+    peaks = profiles.get(profile_key(job), {}).get("peaks", [])
+    return scaled(max(peaks), 115) + 512 if peaks else None
+
+
+def record_peak(profile, leases):
+    peak = max(lease["peak_mib"] for lease in leases)
+    return dict(profile, peaks=(profile.get("peaks", []) + [peak])[-5:])
+
+
+def update_lease(lease, observed_mib, started_at, now, policy, profiles):
+    new = dict(lease, observed_mib=observed_mib)
+    if profiles.get(lease["profile"], {}).get("no_shrink"):
+        new["elastic"] = False
+    if observed_mib > lease["peak_mib"]:
+        new.update(peak_mib=observed_mib, peak_at=now)
+    if observed_mib > lease["reserved_mib"]:
+        new.update(reserved_mib=scaled(observed_mib, 115), elastic=False)
+    elif (new["elastic"] and new["peak_mib"] > 0 and not lease.get("shrunk") and policy["elastic"]
+          and started_at is not None and now - started_at >= policy["settle_min_s"]
+          and now - max(started_at, new["peak_at"]) >= policy["settle_window_s"]):
+        target = scaled(new["peak_mib"], 120) + 1024
+        if target < lease["reserved_mib"]:
+            new.update(reserved_mib=target, shrunk=True)
+    return new
+
+
+_OOM = re.compile(rb"\b(?:CUDA(?: error:)? (?:out[ -]of[ -]memory|OOM)|torch\.(?:cuda\.)?OutOfMemoryError|"
+                  rb"cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY|CUBLAS_STATUS_ALLOC_FAILED)\b", re.I)
+
+
+def exit_state(exit_code, log_tail):
+    if exit_code == 0:
+        return "succeeded"
+    return "oom" if _OOM.search(log_tail.encode("utf-8")[-65536:]) else "failed"
+
+
+def restore_whole(lease, total):
+    restored = dict(lease, exclusive=True, elastic=False)
+    if total is not None:
+        restored.update(reserved_mib=max(total, lease["reserved_mib"]), shrunk=False)
+    return restored
+
+
+def oom_outcome(job, gpu_uuid, cards, profiles, policy):
+    card = next(g for g in cards if g["uuid"] == gpu_uuid)
+    mine = [lease for g in cards for lease in g["leases"] if lease["job"] == job["id"]]
+    alone = (card["healthy"] and card["external_mib"] <= policy["clean_threshold_mib"]
+             and all(lease["job"] == job["id"] for lease in card["leases"]))
+    restored, marked = [], {}
+    for lease in card["leases"]:
+        if lease.get("shrunk"):
+            restored.append(restore_whole(lease, card["total_mib"]))
+            key = lease["profile"]
+            marked[key] = dict(profiles.get(key, {}), no_shrink=True)
+    if not alone and job["retries_oom"] > 0:
+        capacity = retry_ceiling(cards, policy)
+        need = scaled(max(max(l["reserved_mib"], l["peak_mib"]) for l in mine), 130)
+        new = dict(job, state="queued", retry_gpu_uuid=gpu_uuid, retries_oom=job["retries_oom"] - 1,
+                   res=dict(job["res"], vram_mib=need if capacity is None else min(need, capacity)), starving=False,
+                   skipped_since=None, blocked_reason=None, gpus=[])
+        if capacity is None:
+            new["pending_oom_cap"] = True
+    else:
+        new = dict(job, state="oom")
+    return dict(job=new, leases=restored, profiles=marked)
+
+
+def dependency_action(job, states):
+    parents = [states[p] for p in job["after"]]
+    if any(s in {"failed", "oom", "timeout", "cancelled", "lost", "released", "expired", "moved"}
+           for s in parents):
+        return dict(state="cancelled", reason="dep_failed")
+    if all(s == "succeeded" for s in parents):
+        return dict(state="queued")
+    return None
+
+
+def claim_expired(job, granted_at, last_end, active_run, now):
+    since = granted_at if last_end is None else max(granted_at, last_end)
+    return not active_run and now - since > job["claim_ttl_s"]
+
+
+def run_actions(job, run, utils, now, idle_warn_s):
+    since, warned = run["idle_since"], run["idle_warned"]
+    actions = []
+    if run["state"] == "running":
+        if utils and all(u is not None and u < 3 for u in utils):
+            if since is None:
+                since = now
+            if now - since >= idle_warn_s and not warned:
+                actions.append("job.idle")
+                warned = True
+        else:
+            since, warned = None, False
+        if job["time_limit_s"] is not None and now - run["started_at"] >= job["time_limit_s"]:
+            actions.append("timeout")
+        elif since is not None and job["idle_timeout_s"] is not None and now - since >= job["idle_timeout_s"]:
+            actions.append("idle_timeout")
+    return dict(idle_since=since, idle_warned=warned, actions=actions)

@@ -1,0 +1,10 @@
+{
+ "session_id": "00000011-0000-4000-8000-000000000011",
+ "turn_id": "00000012-0000-4000-8000-000000000012",
+ "transcript_path": null,
+ "cwd": "/work/proj",
+ "hook_event_name": "UserPromptSubmit",
+ "model": "gpt-6.2-sol",
+ "permission_mode": "bypassPermissions",
+ "prompt": "Run the sweep on the GPU fleet."
+}

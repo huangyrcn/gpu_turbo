@@ -1,0 +1,11 @@
+{
+ "session_id": "00000014-0000-4000-8000-000000000014",
+ "turn_id": "00000015-0000-4000-8000-000000000015",
+ "transcript_path": "/home/me/.agent/transcripts/00000014-0000-4000-8000-000000000014.jsonl",
+ "cwd": "/work/proj",
+ "hook_event_name": "Stop",
+ "model": "gpt-6.2-sol",
+ "permission_mode": "bypassPermissions",
+ "stop_hook_active": true,
+ "last_assistant_message": "Done."
+}

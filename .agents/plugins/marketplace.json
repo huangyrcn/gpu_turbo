@@ -1,0 +1,20 @@
+{
+  "name": "gpu-turbo",
+  "interface": {
+    "displayName": "gpu-turbo"
+  },
+  "plugins": [
+    {
+      "name": "gpu-turbo",
+      "source": {
+        "source": "local",
+        "path": "./plugins/gpu-turbo"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command 
+# Idx           #    C/G      %      %      %      %      %      %    name 
+    0    2026638     C     99     83      -      -      -      -    VLLM::Worker_TP
+    1    2018062     C      0      0      -      -      -      -    python         
+    2    2026639     C     99     83      -      -      -      -    VLLM::Worker_TP
+    3    2441727     C     99     86      -      -      -      -    VLLM::Worker_TP
+    4     577631     C      0      0      -      -      -      -    python         
+    5     586071     C      -      -      -      -      -      -    llama-server   
+    6          -     -      -      -      -      -      -      -    -              
+    7          -     -      -      -      -      -      -      -    -              
+    8          -     -      -      -      -      -      -      -    -              
+    9    2441728     C     99     86      -      -      -      -    VLLM::Worker_TP

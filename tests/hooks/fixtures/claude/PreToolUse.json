@@ -1,0 +1,18 @@
+{
+ "session_id": "00000005-0000-4000-8000-000000000005",
+ "transcript_path": "/home/me/.agent/transcripts/00000005-0000-4000-8000-000000000005.jsonl",
+ "cwd": "/work/proj",
+ "scratchpad_dir": "/tmp/scratchpad",
+ "prompt_id": "00000006-0000-4000-8000-000000000006",
+ "permission_mode": "auto",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "echo hi",
+  "description": "Print hi"
+ },
+ "tool_use_id": "00000007-0000-4000-8000-000000000007"
+}

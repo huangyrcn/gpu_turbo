@@ -1,0 +1,159 @@
+{
+ "note": "Hand-computed from the fixture files with no leases. Policy: vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_mib=256 (l40: 1536), l40 gpus_allowed=[0,1,2]. sched_free_mib = memory.free - margin(g). external_mib = sum(process memory, min of apps1/apps2) + max(0, memory.used - that sum). A card whose sched_free_mib is negative is closed (§6.3).",
+ "hosts": {
+  "3090": [
+   {
+    "index": 0,
+    "class": "closed",
+    "external_mib": 23400,
+    "sched_free_mib": -1835
+   },
+   {
+    "index": 1,
+    "class": "ext",
+    "external_mib": 1436,
+    "sched_free_mib": 20129
+   },
+   {
+    "index": 2,
+    "class": "closed",
+    "external_mib": 23400,
+    "sched_free_mib": -1835
+   },
+   {
+    "index": 3,
+    "class": "ext",
+    "external_mib": 18028,
+    "sched_free_mib": 3537
+   },
+   {
+    "index": 4,
+    "class": "ext",
+    "external_mib": 2008,
+    "sched_free_mib": 19557
+   },
+   {
+    "index": 5,
+    "class": "closed",
+    "external_mib": 22222,
+    "sched_free_mib": -657
+   },
+   {
+    "index": 6,
+    "class": "clean",
+    "external_mib": 1,
+    "sched_free_mib": 23612
+   },
+   {
+    "index": 7,
+    "class": "clean",
+    "external_mib": 1,
+    "sched_free_mib": 23612
+   },
+   {
+    "index": 8,
+    "class": "clean",
+    "external_mib": 1,
+    "sched_free_mib": 23612
+   },
+   {
+    "index": 9,
+    "class": "ext",
+    "external_mib": 18028,
+    "sched_free_mib": 3537
+   }
+  ],
+  "l40": [
+   {
+    "index": 0,
+    "class": "ext",
+    "external_mib": 18177,
+    "sched_free_mib": 27775
+   },
+   {
+    "index": 1,
+    "class": "ext",
+    "external_mib": 21381,
+    "sched_free_mib": 24571
+   },
+   {
+    "index": 2,
+    "class": "ext",
+    "external_mib": 38701,
+    "sched_free_mib": 4198
+   },
+   {
+    "index": 3,
+    "class": "closed",
+    "external_mib": 1104,
+    "sched_free_mib": 46897
+   }
+  ],
+  "4090x4": [
+   {
+    "index": 0,
+    "class": "clean",
+    "external_mib": 0,
+    "sched_free_mib": 23698
+   },
+   {
+    "index": 1,
+    "class": "clean",
+    "external_mib": 0,
+    "sched_free_mib": 23698
+   },
+   {
+    "index": 2,
+    "class": "clean",
+    "external_mib": 0,
+    "sched_free_mib": 23698
+   },
+   {
+    "index": 3,
+    "class": "ext",
+    "external_mib": 13044,
+    "sched_free_mib": 8605
+   }
+  ],
+  "4090x2": [
+   {
+    "index": 0,
+    "class": "clean",
+    "external_mib": 1,
+    "sched_free_mib": 23818
+   },
+   {
+    "index": 1,
+    "class": "clean",
+    "external_mib": 1,
+    "sched_free_mib": 23818
+   }
+  ],
+  "v100x4": [
+   {
+    "index": 0,
+    "class": "clean",
+    "external_mib": 5,
+    "sched_free_mib": 31978
+   },
+   {
+    "index": 1,
+    "class": "clean",
+    "external_mib": 5,
+    "sched_free_mib": 31978
+   },
+   {
+    "index": 2,
+    "class": "clean",
+    "external_mib": 5,
+    "sched_free_mib": 31978
+   },
+   {
+    "index": 3,
+    "class": "clean",
+    "external_mib": 5,
+    "sched_free_mib": 31978
+   }
+  ]
+ }
+}

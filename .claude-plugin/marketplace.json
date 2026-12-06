@@ -1,0 +1,14 @@
+{
+  "name": "gpu-turbo",
+  "owner": {
+    "name": "gpu-turbo"
+  },
+  "description": "gpu-turbo: host-authoritative GPU/CPU scheduler plus Claude Code / Codex / Antigravity wrappers.",
+  "plugins": [
+    {
+      "name": "gpu-turbo",
+      "source": "./plugins/gpu-turbo",
+      "description": "GPU/CPU fleet scheduler for coding agents: submit jobs with gtb, it picks hosts and GPUs, shares cards, queues, wakes the agent, and pushes idle capacity."
+    }
+  ]
+}

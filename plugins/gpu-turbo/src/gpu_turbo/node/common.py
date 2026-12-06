@@ -1,0 +1,132 @@
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+VERSION = "0.2.10"
+DEFAULTS = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_mib=256,
+                squeeze_foreign=True, reserve_empty=0, reserve_patience_s=600, starvation_after_s=600,
+                gpus_allowed=None, elastic=True, cpu_reserve=2, mem_reserve_mib=8192, tags=[], tick_busy_s=2,
+                tick_idle_s=15, log_retention_days=7, claim_ttl_s=600, settle_min_s=180, settle_window_s=300,
+                probe_timeout_s=10, idle_warn_s=900, term_grace_s=30, supervisor_retry_s=30)
+
+
+def home_dir():
+    if "GPU_TURBO_HOME" in os.environ:
+        if not os.environ.get("GPU_TURBO_NVIDIA_SMI"):
+            raise ValueError("GPU_TURBO_HOME requires GPU_TURBO_NVIDIA_SMI")
+        fake = shutil.which(os.environ["GPU_TURBO_NVIDIA_SMI"])
+        driver = shutil.which("nvidia-smi", path=os.defpath)
+        if fake and driver and os.path.samefile(fake, driver):
+            raise ValueError("GPU_TURBO_HOME requires a fake nvidia-smi")
+        return Path(os.environ["GPU_TURBO_HOME"]).resolve()
+    return Path.home() / ".local/state/gpu-turbo"
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def identifier(value):
+    check(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", value),
+          "invalid id: %r" % (value,))
+    return value
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def strings(value):
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
+
+
+def policy(home, overrides):
+    result = dict(DEFAULTS, host=socket.gethostname(), scratch=str(home / "scratch"), log_dir=str(home / "logs"))
+    check(isinstance(overrides, dict), "policy must be an object")
+    for k, v in overrides.items():
+        if k == "gpus_allowed":
+            valid = v is None or isinstance(v, list) and all(type(i) is int and i >= 0 for i in v)
+        elif k == "tags":
+            valid = strings(v)
+        elif k in ("log_dir", "scratch"):
+            valid = isinstance(v, str) and os.path.isabs(v) and "\0" not in v
+        elif k == "host":
+            valid = isinstance(v, str) and bool(v)
+        elif k in ("elastic", "squeeze_foreign"):
+            valid = type(v) is bool
+        elif k in result:
+            valid = number(v) and (k not in ("tick_busy_s", "tick_idle_s", "probe_timeout_s") or v > 0)
+            if k in ("reserve_empty", "vram_margin_mib", "foreign_headroom_mib", "clean_threshold_mib"):
+                valid = valid and type(v) is int
+        else:
+            valid = False
+        check(valid, "invalid policy field: " + k)
+        result[k] = v
+    return result
+
+
+def policy_hash(p):
+    return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def atomic(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=str(path.parent), delete=False) as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def acquire(path, shared=False, wait=0):
+    f = path.open("a+")
+    end = time.monotonic() + wait
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    while True:
+        try:
+            fcntl.flock(f, mode | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                f.close()
+                return None
+            time.sleep(min(0.02, remaining))
+
+
+def locked(path):
+    f = acquire(path, shared=True)
+    if f is None:
+        return True
+    f.close()
+    return False
+
+
+def node_command(*args):
+    prefix = [sys.argv[0]] if sys.argv[0].endswith(".pyz") else [
+        "-I", "-B", "-S", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "from gpu_turbo.__main__ import main; sys.exit(main())", str(Path(__file__).resolve().parents[2])]
+    return [sys.executable] + prefix + ["node"] + list(args)
+
+
+def service_env():
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI")}

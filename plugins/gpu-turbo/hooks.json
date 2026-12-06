@@ -1,0 +1,25 @@
+{
+  "gpu-turbo": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ./bin/gtb hook --host agy SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./bin/gtb hook --host agy PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./bin/gtb hook --host agy Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

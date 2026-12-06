@@ -1,0 +1,797 @@
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import shlex
+import signal
+import threading
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from unittest.mock import patch
+
+from gpu_turbo import kernel
+from gpu_turbo.node import daemon, probe, rpc, store, supervisor
+from gpu_turbo.node.common import acquire, atomic, locked, policy, read_json
+from gpu_turbo.node.supervisor import LIBC
+
+NODE = [sys.executable, "-m", "gpu_turbo", "node"]
+FAKE = str(Path(__file__).with_name("fake_smi.py").resolve())
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux /proc, flock and subreaper")
+class RuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 收养故意杀 supervisor 的用例留下的孤儿，测试不依赖远端 PID 1 的收割行为。
+        if LIBC.prctl(36, 1, 0, 0, 0):
+            raise OSError("cannot become subreaper")
+
+    @classmethod
+    def tearDownClass(cls):
+        LIBC.prctl(36, 0, 0, 0, 0)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="n-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = patch.dict(os.environ, GPU_TURBO_HOME=tmp.name, GPU_TURBO_NVIDIA_SMI=FAKE)
+        env.start()
+        self.addCleanup(env.stop)
+        self.settings = dict(host="test", tick_busy_s=0.12, tick_idle_s=0.12, claim_ttl_s=60,
+                             term_grace_s=0.2, probe_timeout_s=2, supervisor_retry_s=0.3,
+                             cpu_reserve=0, mem_reserve_mib=0)
+        self.configure()
+        self.gpus([0])
+        self.db = store.connect(self.home)
+        self.children = []
+        self.addCleanup(self.clean)
+
+    def clean(self):
+        if locked(self.home / "daemon.lock"):
+            with store.transaction(self.db, True):
+                store.put(self.db, "shutdown", time.monotonic())
+            (self.home / "wake").touch()
+            self.until(lambda: not locked(self.home / "daemon.lock"))
+        for folder in (self.home / "runs").glob("*"):
+            atomic(folder / "cancel", dict(reason="cancelled"))
+        (self.home / "finish").touch()
+        for child in self.children:
+            child.wait(timeout=10)
+        # 这里只 wait 自己启动和收养的进程；检查所有后台进程确已退出。
+        def drained():
+            try:
+                return os.waitpid(-1, os.WNOHANG)[0] > 0 and drained()
+            except ChildProcessError:
+                return True
+        self.until(drained)
+        self.db.close()
+
+    def configure(self, **values):
+        self.settings.update(values)
+        atomic(self.home / "policy.json", self.settings)
+
+    def gpus(self, used, **extras):
+        atomic(self.home / "smi.json", dict(used=used, **extras))
+
+    def until(self, condition):
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            result = condition()
+            if result:
+                return result
+            time.sleep(0.025)
+        log = self.home / "daemon.log"
+        self.fail("condition timed out; daemon.log: " + (log.read_text()[-3000:] if log.exists() else "(foreground)"))
+
+    def start(self, *args):
+        child = subprocess.Popen(NODE + list(args))
+        self.children.append(child)
+        return child
+
+    def stop(self):
+        self.call("shutdown")
+        self.until(lambda: not locked(self.home / "daemon.lock"))
+
+    def message(self, op, req_id=None, **args):
+        return dict(v=1, op=op, args=args, req_id=req_id or uuid.uuid4().hex)
+
+    def send(self, req):
+        run = subprocess.run(NODE + ["rpc"], input=json.dumps(req), stdout=subprocess.PIPE, text=True,
+                             check=True, timeout=20)
+        return json.loads(run.stdout)
+
+    def call(self, op, **args):
+        res = self.send(self.message(op, **args))
+        self.assertTrue(res["ok"], res)
+        return res["result"]
+
+    def spec(self, jid, command=":", cpu=False, reserve=False, **extras):
+        j = dict(id=jid, project="p", name=jid, owner=dict(session="s"), retries_oom=0,
+                 variants={"test": dict(cwd=str(self.home))}, res=dict(gpus=[0, 0] if cpu else [1, 1],
+                 vram_mib=20480, cpus=1), command=command, kind="reserve" if reserve else "batch")
+        if not reserve:
+            j["run_ids"] = [jid + "-1"]
+        j.update(extras)
+        return j
+
+    def submit(self, *specs):
+        result = self.call("submit", jobs=list(specs))
+        self.assertEqual([i["status"] for i in result["jobs"]], ["accepted"] * len(specs))
+
+    def state(self, jid):
+        return store.jobs(self.db, "WHERE id=?", (jid,))[0]["state"]
+
+    def reaches(self, jid, state):
+        self.until(lambda: self.state(jid) == state)
+
+    def prepared(self, specs):
+        with acquire(self.home / "daemon.lock"):
+            with store.transaction(self.db, True):
+                items = rpc.submit(self.db, specs, policy(self.home, self.settings), time.time())["jobs"]
+                self.assertTrue(all(i["status"] == "accepted" for i in items), items)
+            return daemon.tick(self.db, self.home)
+
+    def launch_file(self, status, jid):
+        j = next(j for j in status["jobs"] if j["id"] == jid)
+        r = self.db.execute("SELECT * FROM runs WHERE run_id=?", (j["run"],)).fetchone()
+        folder = self.home / "runs" / j["run"]
+        folder.mkdir(parents=True)
+        Path(r["log"]).parent.mkdir(exist_ok=True)
+        atomic(folder / "launch.json", json.loads(r["launch"]))
+        return folder
+
+    def test_b01_concurrent_submit(self):
+        env = dict(os.environ)
+        del env["GPU_TURBO_NVIDIA_SMI"]
+        invalid = subprocess.run(NODE + ["ensure"], env=env, capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"GPU_TURBO_NVIDIA_SMI", invalid.stderr)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(self.submit, [self.spec(j, reserve=True) for j in ("a", "b")]))
+        self.until(lambda: "granted" in (self.state("a"), self.state("b")))
+        result = self.call("status")
+        self.assertCountEqual([j["state"] for j in result["jobs"]], ["granted", "queued"])
+        self.assertEqual(len(result["gpus"][0]["leases"]), 1)
+
+    def test_b02_committed_grant_restarts_once(self):
+        self.prepared([self.spec("a", "echo x >> count")])
+        self.assertEqual(self.state("a"), "starting")
+        self.assertFalse((self.home / "runs/a-1/started.json").exists())
+        self.start("daemon")
+        self.reaches("a", "succeeded")
+        self.assertEqual((self.home / "count").read_text(), "x\n")
+        self.assertEqual(len(self.call("info", id="a")["runs"]), 1)
+
+    def test_b03_dead_supervisor_holds_lease(self):
+        cmd = "echo x >> count; while [ ! -f finish ]; do sleep .05; done"
+        status = self.prepared([self.spec("a", cmd)])
+        folder = self.launch_file(status, "a")
+        sup = self.start("supervise", "a-1")
+        self.until(lambda: (self.home / "count").exists())
+        self.assertEqual(read_json(folder / "started.json")["pid"], sup.pid)
+        sup.kill()
+        sup.wait(timeout=5)
+        self.start("daemon")
+        self.reaches("a", "orphaned")
+        self.assertEqual(len(store.leases(self.db)), 1)
+        (self.home / "finish").touch()
+        self.reaches("a", "lost")
+        self.assertEqual(store.leases(self.db), [])
+        self.assertEqual((self.home / "count").read_text(), "x\n")
+
+    def test_b04_two_supervisors(self):
+        status = self.prepared([self.spec("a", "echo x >> count")])
+        folder = self.launch_file(status, "a")
+        pair = [self.start("supervise", "a-1") for _ in range(2)]
+        self.assertEqual([p.wait(timeout=5) for p in pair], [0, 0])
+        self.assertEqual(read_json(folder / "exit.json")["exit_code"], 0)
+        self.assertEqual((self.home / "count").read_text(), "x\n")
+
+        for marker in ("exit.json", "started.json"):
+            path = folder / marker
+            path.rename(folder / "saved")
+            self.assertEqual(self.start("supervise", "a-1").wait(timeout=5), 0)
+            self.assertFalse(path.exists())
+            self.assertEqual((self.home / "count").read_text(), "x\n")
+            (folder / "saved").rename(path)
+
+    def test_b05_cancel_descendants(self):
+        decoy = subprocess.Popen(["sleep", "120"], env=dict(os.environ, GPU_TURBO_NONCE="same-name-different-value"))
+        self.children.append(decoy)
+        self.addCleanup(lambda: decoy.terminate() if decoy.poll() is None else None)
+        tmux = shutil.which("tmux")
+        cmd = ["sleep 120 & echo $! > background",
+               "( setsid sh -c 'echo $$ > detached; exec sleep 120' & wait ) &"]
+        if tmux:
+            cmd += ["tmux -f /dev/null new-session -d 'sleep 120'",
+                    "tmux display-message -p '#{pid}' > server"]
+        cmd += ["trap 'echo term > term' TERM", "echo $$ > main",
+                "while [ ! -f finish ]; do sleep .05; done"]
+        self.submit(self.spec("tree", "\n".join(cmd)))
+        files = ["background", "detached", "main"] + (["server"] if tmux else [])
+        self.until(lambda: all((self.home / f).exists() and (self.home / f).read_text().strip() for f in files))
+        pids = [int((self.home / f).read_text()) for f in files]
+        self.assertTrue(all(Path("/proc", str(pid)).exists() for pid in pids))
+        self.call("cancel", id="tree")
+        self.reaches("tree", "cancelled")
+        self.assertTrue(all(not Path("/proc", str(pid)).exists() for pid in pids))
+        self.assertTrue((self.home / "term").exists())
+        self.assertEqual(self.call("info", id="tree")["runs"][0]["exit_code"], 137)
+        self.assertIsNone(decoy.poll())
+
+    def test_b05_explicit_orphan_cancel(self):
+        cmd = "echo $$ > child; trap '' TERM; while [ ! -f finish ]; do sleep .05; done"
+        status = self.prepared([self.spec("a", cmd)])
+        self.launch_file(status, "a")
+        sup = self.start("supervise", "a-1")
+        self.until(lambda: (self.home / "child").exists())
+        sup.kill()
+        sup.wait(timeout=5)
+        daemon.tick(self.db, self.home)
+        self.assertEqual(self.state("a"), "orphaned")
+        decoy = subprocess.Popen(["sleep", "120"], env=dict(os.environ, GPU_TURBO_NONCE="different"))
+        self.children.append(decoy)
+        self.addCleanup(lambda: decoy.terminate() if decoy.poll() is None else None)
+        nonce, = self.db.execute("SELECT nonce FROM runs").fetchone()
+        self.assertNotIn(str(decoy.pid), probe.processes({nonce}, set(), set()))
+        with acquire(self.home / "daemon.lock"):
+            self.call("cancel", id="a")
+            # 模拟扫描后 PID 指向诱饵，送信号前仍须从 pidfd 对应的进程复核。
+            real_nonce = probe.nonce_of
+            with patch.object(probe, "nonce_of", side_effect=lambda pid: nonce if pid == decoy.pid else real_nonce(pid)), \
+                    patch.object(supervisor.os, "kill", side_effect=AssertionError("expected pidfd")):
+                daemon.tick(self.db, self.home)
+            self.assertIsNone(decoy.poll())
+        self.start("daemon")
+        self.reaches("a", "lost")
+        self.assertFalse(store.leases(self.db))
+        self.assertFalse((self.home / "finish").exists())
+
+    def test_b06_replay_submit_exec_cancel(self):
+        requests = [self.message("submit", jobs=[self.spec("r", reserve=True)]),
+                    self.message("exec", id="r", run_id="cmd", command="echo x >> count; exec sleep 120"),
+                    self.message("cancel", id="r")]
+        for req, state in zip(requests, ("granted", "running", "cancelled")):
+            first = self.send(req)
+            self.assertTrue(first["ok"], first)
+            self.reaches("r", state)
+            self.assertEqual(self.send(req), first)
+        self.assertEqual((self.home / "count").read_text(), "x\n")
+        info = self.call("info", id="r")
+        self.assertEqual(len(info["runs"]), 1)
+        self.assertEqual(len(info["leases"]), 1)
+        self.assertEqual([e["kind"] for e in self.call("events")["events"]].count("job.cancelled"), 1)
+
+    def test_b07_expiry_unblocks_next(self):
+        self.configure(claim_ttl_s=0.5)
+        self.submit(self.spec("a", reserve=True), self.spec("b"))
+        self.reaches("a", "expired")
+        self.reaches("b", "succeeded")
+        events = [e["kind"] for e in self.call("events", job="a")["events"]]
+        self.assertIn("lease.expiring", events)
+        self.assertIn("lease.expired", events)
+
+    def test_b07_claim_races_expiry(self):
+        status = self.prepared([self.spec("a", reserve=True)])
+        j, = status["jobs"]
+        opened, start, entered = (threading.Event() for _ in range(3))
+
+        def claim():
+            db = store.connect(self.home)
+            db.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+            opened.set()
+            self.assertTrue(start.wait(5))
+            with patch.object(store, "connect", return_value=db):
+                return rpc.handle(self.home, self.message("exec", id="a", run_id="claim", command=":"))
+
+        with acquire(self.home / "daemon.lock"), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(claim)
+            self.assertTrue(opened.wait(5))
+            with store.transaction(self.db, True):
+                start.set()
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(future.done())
+                daemon.reconcile_queue(self.db, status["policy"], j["granted_at"] + j["claim_ttl_s"] + 1, [j])
+            reply = future.result(timeout=5)
+        self.assertEqual(reply["error"]["code"], "invalid_request")
+        self.assertEqual(self.state("a"), "expired")
+        self.assertFalse(self.db.execute("SELECT * FROM runs").fetchall())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='lease.expired'").fetchone()[0], 1)
+
+    def test_b08_bad_card(self):
+        self.gpus([0, 0], bad=[0])
+        self.submit(self.spec("gpu", reserve=True), self.spec("cpu", cpu=True), self.spec("q", reserve=True))
+        self.reaches("gpu", "granted")
+        self.reaches("cpu", "succeeded")
+        s = self.call("status")
+        self.assertEqual([c["healthy"] for c in s["gpus"]], [False, True])
+        self.assertEqual(self.state("q"), "queued")
+        self.assertEqual(store.leases(self.db)[0]["gpu_index"], 1)
+
+    def test_b08_timeout_continues_cpu(self):
+        self.configure(probe_timeout_s=0.3)
+        self.gpus([0], delay=2)
+        self.submit(self.spec("gpu"), self.spec("cpu", cpu=True))
+        self.reaches("cpu", "succeeded")
+        self.assertEqual(self.state("gpu"), "queued")
+        self.assertTrue(self.call("events", kind="host.probe_failed")["events"])
+        self.assertTrue(locked(self.home / "daemon.lock"))
+        self.gpus([0])
+        self.reaches("gpu", "succeeded")
+
+    def test_b09_dependencies_restart(self):
+        cmd = "while [ ! -f finish ]; do sleep .05; done"
+        self.submit(self.spec("p", cmd, cpu=True), self.spec("f", cmd + "; exit 7", cpu=True),
+                    self.spec("ok", after=["p"], cpu=True), self.spec("no", after=["f"], cpu=True))
+        self.reaches("p", "running")
+        self.reaches("f", "running")
+        self.assertTrue(self.call("info", id="p")["job"]["pinned"])
+        self.assertEqual((self.state("ok"), self.state("no")), ("held", "held"))
+        self.stop()
+        (self.home / "finish").touch()
+        self.start("daemon")
+        self.reaches("ok", "succeeded")
+        self.reaches("no", "cancelled")
+        self.assertEqual(self.call("info", id="no")["job"]["reason"], "dep_failed")
+
+    def test_b10_boot_change(self):
+        self.gpus([0, 0, 0])
+        self.prepared([self.spec(j) for j in ("a", "b", "c")] + [self.spec("q", tags=["other"])])
+        with store.transaction(self.db, True):
+            store.put(self.db, "boot_id", "previous-boot")
+            for j, state in [("b", "running"), ("c", "orphaned")]:
+                self.db.execute("UPDATE jobs SET state=? WHERE id=?", (state, j))
+                self.db.execute("UPDATE runs SET state=? WHERE job_id=?", (state, j))
+        with acquire(self.home / "daemon.lock"):
+            reply = self.send(self.message("cancel", id="a"))
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(self.state("c"), "lost")
+        self.assertEqual([self.state(j) for j in "abcq"], ["lost", "lost", "lost", "queued"])
+        self.assertEqual(store.leases(self.db), [])
+        self.assertEqual({r[0] for r in self.db.execute("SELECT reason FROM runs")}, {"reboot"})
+
+    def test_b11_environment(self):
+        gpu, cpu = self.spec("gpu", "env > gpu.env"), self.spec("cpu", "env > cpu.env", cpu=True)
+        for spec in (gpu, cpu):
+            del spec["res"]["cpus"]
+        self.submit(gpu, cpu)
+        self.reaches("cpu", "succeeded")
+        self.reaches("gpu", "succeeded")
+        env = dict(line.split("=", 1) for line in (self.home / "gpu.env").read_text().splitlines() if "=" in line)
+        self.assertEqual(env["GPU_TURBO_CPUS"], str(min(8, os.cpu_count())))
+        self.assertIn("GPU_TURBO_CPUS=1", (self.home / "cpu.env").read_text().splitlines())
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertEqual(env["GPU_TURBO_VRAM_MIB"], "20480")
+        nonce = self.db.execute("SELECT nonce FROM runs WHERE job_id='gpu'").fetchone()[0]
+        self.assertTrue(nonce)
+        self.assertEqual(env["GPU_TURBO_NONCE"], nonce)
+        self.assertEqual(env["TMUX_TMPDIR"], str(self.home / "runs/gpu-1"))
+        self.assertIn("CUDA_VISIBLE_DEVICES=", (self.home / "cpu.env").read_text().splitlines())
+
+    def test_b12_oom_retry_and_final(self):
+        self.gpus([1400])
+        j = self.spec("oom", "echo 'CUDA out of memory'; exit 5", retries_oom=2, run_ids=["r1", "r2", "r3"])
+        self.submit(j)
+        self.until(lambda: store.jobs(self.db)[0].get("retry_gpu_uuid"))
+        self.assertEqual(self.state("oom"), "queued")
+        self.gpus([0])
+        self.reaches("oom", "oom")
+        info = self.call("info", id="oom")
+        self.assertEqual([r["state"] for r in info["runs"]], ["oom", "oom"])
+        self.assertEqual([l["reserved_mib"] for l in info["leases"]], [20480, 24064])
+        self.assertEqual(info["job"]["retries_oom"], 1)
+        self.assertIn("out of memory", self.call("logs", run_id="r2")["text"])
+
+    def test_b12_oom_after_policy_closes_gpu(self):
+        self.gpus([1400])
+        cmd = "while [ ! -f finish ]; do sleep .05; done; echo CUDA_ERROR_OUT_OF_MEMORY; exit 1"
+        self.submit(self.spec("a", cmd, retries_oom=1, run_ids=["a1", "a2"]))
+        self.reaches("a", "running")
+        changed = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[]))
+        self.assertEqual(self.call("hello")["policy_hash"], changed["policy_hash"])
+        (self.home / "finish").touch()
+        self.reaches("a", "queued")
+        self.assertEqual(self.call("info", id="a")["runs"][0]["state"], "oom")
+        self.gpus([0])
+        self.call("set_policy", policy=self.settings)
+        self.reaches("a", "oom")
+
+    def test_b13_ensure_single_daemon(self):
+        self.assertFalse(locked(self.home / "daemon.lock"))
+        subprocess.run(NODE + ["ensure"], check=True)
+        path = self.home / "daemon.lock"
+        self.until(lambda: path.read_text() and locked(path))
+        pid = int(path.read_text())
+        subprocess.run(NODE + ["ensure"], check=True)
+        self.assertEqual(int(path.read_text()), pid)
+        self.assertTrue(self.call("hello")["daemon_alive"])
+        self.stop()
+        self.assertFalse(locked(path))
+
+    def test_b14_events_and_wait(self):
+        self.submit(self.spec("a", "while [ ! -f finish ]; do sleep .05; done"))
+        self.reaches("a", "running")
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.call, "wait", id="a", states=["succeeded"], timeout_s=10)
+            time.sleep(0.25)
+            self.assertFalse(future.done())
+            (self.home / "finish").touch()
+            self.assertEqual(future.result()["job"]["state"], "succeeded")
+        page = self.call("events", session="s", limit=2)
+        next_page = self.call("events", project="p", cursor=page["cursor"], limit=2)
+        events = page["events"] + next_page["events"]
+        self.assertEqual([e["kind"] for e in events], ["job.queued", "job.granted", "job.started", "job.finished"])
+        self.assertEqual(sorted(set(e["id"] for e in events)), [e["id"] for e in events])
+        self.assertEqual(self.call("events", cursor=next_page["cursor"])["events"], [])
+
+    def test_b15_status_predicts_grant(self):
+        self.gpus([0, 0])
+        self.prepared([self.spec("tenant", reserve=True)])
+        with acquire(self.home / "daemon.lock"):
+            self.submit(self.spec("large", reserve=True), self.spec("later", reserve=True))
+            stale = store.meta(self.db, "raw")
+            stale["ts"] -= 10
+            store.put(self.db, "raw", stale)
+            s = self.call("status")
+            self.assertGreater(s["ts"], stale["ts"] + 5)
+        self.assertTrue(set("host ts boot_id version daemon_alive policy gpus cpu mem jobs profiles last_grant_at".split()) <= s.keys())
+        card = s["gpus"][0]
+        self.assertTrue(set("index uuid name total_mib used_mib free_mib util healthy allowed class external_mib "
+                            "sched_free_mib drain_job external leases".split()) <= card.keys())
+        self.assertTrue(set("job run project session name reserved_mib observed_mib peak_mib util exclusive "
+                            "elastic granted_at".split()) <= card["leases"][0].keys())
+        self.assertTrue(set("ncores busy_ema free".split()) <= s["cpu"].keys())
+        self.assertTrue(set("total_mib available_mib free_mib".split()) <= s["mem"].keys())
+        self.assertTrue(set("id prev state kind project session group name priority enqueued_at starving pinned "
+                            "blocked_reason res gpus hosts profile skipped_since retry_gpu_uuid after tags "
+                            "claim_ttl_s retries_oom".split()) <= s["jobs"][0].keys())
+        predicted = kernel.schedule(s, s, s["policy"], time.time())["grants"]
+        self.assertEqual(len(predicted), 1)
+        self.start("daemon")
+        winner = predicted[0]
+        self.reaches(winner["job"], "granted")
+        actual = next(l for l in store.leases(self.db) if l["job"] == winner["job"])
+        self.assertEqual((actual["gpu_uuid"], actual["reserved_mib"]),
+                         (winner["leases"][0]["gpu_uuid"], winner["leases"][0]["reserved_mib"]))
+        self.assertEqual(len(store.leases(self.db)), 2)
+        self.call("release", id=winner["job"])
+        self.assertEqual(self.state(winner["job"]), "released")
+        self.assertEqual(len(self.call("list", all=True)["jobs"]), 3)
+        report = self.call("report")
+        self.assertGreater(report["projects"]["p"]["gpu_hours"], 0)
+        self.assertGreaterEqual(report["projects"]["p"]["reserved_mib"], 40960)
+        self.assertTrue(report["host_day"])
+
+    def test_arrival_on_destination(self):
+        self.configure(reserve_empty=1, reserve_patience_s=60)
+        spec = self.spec("next", reserve=True, prev="original", arrived_at=1, enqueued_at=1)
+        del spec["res"]["cpus"]
+        before = time.time()
+        status = self.prepared([spec])
+        j = status["jobs"][0]
+        self.assertEqual((j["state"], j["enqueued_at"]), ("queued", 1))
+        self.assertGreaterEqual(j["arrived_at"], before)
+        self.assertEqual(j["res"]["cpus"], min(8, status["cpu"]["ncores"]))
+        for age, grants in [(59, []), (60, ["next"])]:
+            result = kernel.schedule(status, status, status["policy"], j["arrived_at"] + age)
+            self.assertEqual([g["job"] for g in result["grants"]], grants)
+
+    def test_missing_card_at_run_exit(self):
+        j = self.spec("victim", "echo CUDA_ERROR_OUT_OF_MEMORY; exit 1", retries_oom=1, run_ids=["r1", "r2"])
+        status = self.prepared([j])
+        saved = store.leases(self.db)
+        self.launch_file(status, "victim")
+        self.gpus([])
+        store.put(self.db, "raw", {})
+        with acquire(self.home / "daemon.lock"):
+            missing = daemon.tick(self.db, self.home)
+            self.assertEqual(store.leases(self.db), saved)
+            card, = missing["gpus"]
+            self.assertEqual((card["class"], card["leases"][0]["job"]), ("closed", "victim"))
+            self.assertEqual(self.start("supervise", "r1").wait(timeout=5), 0)
+            daemon.tick(self.db, self.home)
+            self.assertEqual(self.state("victim"), "queued")
+            self.assertFalse(store.leases(self.db))
+            self.gpus([0])
+            healthy = daemon.tick(self.db, self.home)
+            self.assertEqual(healthy["jobs"][0]["run"], "r2")
+            self.assertEqual(store.leases(self.db)[0]["reserved_mib"], 24064)
+
+    def test_run_cannot_start_daemon_and_services_exec_clean(self):
+        node = shlex.join(NODE)
+        cmd = "%s ensure 2> ensure.err; echo %s | %s rpc > reply; while [ ! -f finish ]; do sleep .05; done" % (
+            node, shlex.quote(json.dumps(self.message("submit", jobs=[self.spec("nested")]))), node)
+        spec = self.spec("managed", cmd)
+        spec["variants"]["test"]["env"] = {"PYTHONPATH": str(Path(daemon.__file__).resolve().parents[2])}
+        status = self.prepared([spec])
+        self.launch_file(status, "managed")
+        with patch.dict(os.environ, GPU_TURBO_NONCE="outer", GPU_TURBO_HOST="outer"):
+            sup = self.start("supervise", "managed-1")
+        reply = self.home / "reply"
+        self.until(lambda: reply.exists() and reply.stat().st_size)
+        self.assertEqual(read_json(reply)["error"]["code"], "daemon_not_running")
+        self.assertIn("daemon not running", (self.home / "ensure.err").read_text())
+        self.assertTrue((self.home / "wake").exists())
+        lock = self.home / "daemon.lock"
+        self.assertFalse(locked(lock))
+        self.assertEqual([j["id"] for j in store.jobs(self.db)], ["managed"])
+        env = Path("/proc/%d/environ" % sup.pid).read_bytes().split(b"\0")
+        self.assertEqual({v.split(b"=")[0] for v in env if v.startswith(b"GPU_TURBO_")},
+                         {b"GPU_TURBO_HOME", b"GPU_TURBO_NVIDIA_SMI"})
+        with patch.dict(os.environ, GPU_TURBO_SESSION="outer"):
+            self.call("hello")
+        self.until(lambda: lock.read_text())
+        pid = int(lock.read_text())
+        self.assertIn(b"node\0daemon\0", Path("/proc/%d/cmdline" % pid).read_bytes())
+        self.assertNotIn(b"GPU_TURBO_SESSION=", Path("/proc/%d/environ" % pid).read_bytes())
+        rows = self.db.execute("SELECT * FROM runs").fetchall()
+        excluded = probe.service_pids(self.home, rows)
+        self.assertTrue({sup.pid, pid} <= excluded)
+        with patch.object(probe, "nonce_of", side_effect=lambda p: "outer" if p in (sup.pid, pid) else None):
+            self.assertFalse(probe.processes({"outer"}, set(), excluded))
+
+    def test_busy_rpc_is_json(self):
+        self.assertEqual(self.db.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+        with acquire(self.home / "daemon.lock"), store.transaction(self.db, True):
+            req = self.message("submit", jobs=[self.spec("a")])
+            reply = subprocess.run(NODE + ["rpc"], input=json.dumps(req), capture_output=True,
+                                   text=True, check=True, timeout=45)
+            self.assertEqual(json.loads(reply.stdout)["error"]["code"], "busy")
+        self.assertFalse(store.jobs(self.db))
+
+    def test_dispatch_failure_is_local_to_run(self):
+        bad = self.home / "bad-scratch"
+        bad.touch()
+        self.configure(scratch=str(bad))
+        self.prepared([self.spec("bad")])
+        self.configure(scratch=str(self.home / "scratch"))
+        with acquire(self.home / "daemon.lock"):
+            self.submit(self.spec("good", "echo ok > ran", cpu=True))
+        self.start("daemon")
+        self.reaches("good", "succeeded")
+        self.assertEqual(self.state("bad"), "failed")
+        self.assertIn(str(bad), self.call("info", id="bad")["runs"][0]["reason"])
+        self.assertFalse(store.leases(self.db))
+        self.assertEqual((self.home / "ran").read_text(), "ok\n")
+
+    def test_fatal_traceback_in_daemon_log(self):
+        (self.home / "policy.json").write_text("{")
+        subprocess.run(NODE + ["ensure"], check=True)
+        path = self.home / "daemon.log"
+        self.until(lambda: "JSONDecodeError" in path.read_text())
+        self.assertIn("Traceback (most recent call last)", path.read_text())
+        self.assertFalse(locked(self.home / "daemon.lock"))
+
+    def test_running_cancel_survives_dead_supervisor(self):
+        status = self.prepared([self.spec("a", "echo ready > child; while [ ! -f finish ]; do sleep .05; done")])
+        self.launch_file(status, "a")
+        sup = self.start("supervise", "a-1")
+        self.until(lambda: (self.home / "child").exists())
+        daemon.tick(self.db, self.home)
+        self.assertEqual(self.state("a"), "running")
+        os.kill(sup.pid, signal.SIGSTOP)
+        try:
+            with acquire(self.home / "daemon.lock"):
+                self.call("cancel", id="a")
+        finally:
+            sup.kill()
+            sup.wait(timeout=5)
+        self.start("daemon")
+        self.reaches("a", "lost")
+        self.assertFalse(store.leases(self.db))
+        self.assertFalse((self.home / "finish").exists())
+
+    def test_release_wins_over_completed_reserve_exec(self):
+        self.prepared([self.spec("r", reserve=True)])
+        with acquire(self.home / "daemon.lock"):
+            self.call("exec", id="r", run_id="r1", command=":")
+            status = daemon.tick(self.db, self.home)
+            folder = self.launch_file(status, "r")
+            self.assertEqual(self.start("supervise", "r1").wait(timeout=5), 0)
+            self.assertIsNone(read_json(folder / "exit.json")["reason"])
+            self.call("release", id="r")
+            daemon.tick(self.db, self.home)
+        self.assertEqual(self.state("r"), "released")
+        self.assertFalse(store.leases(self.db))
+
+    def test_starting_cancel_skips_command(self):
+        self.prepared([self.spec("a", "echo ran > ran")])
+        with acquire(self.home / "daemon.lock"):
+            self.call("cancel", id="a")
+        self.start("daemon")
+        self.reaches("a", "cancelled")
+        folder = self.home / "runs/a-1"
+        self.assertEqual(read_json(folder / "exit.json")["reason"], "cancelled")
+        self.assertFalse((folder / "started.json").exists())
+        self.assertFalse((self.home / "ran").exists())
+
+    def test_stale_grant_cannot_revive_cancelled_job(self):
+        with acquire(self.home / "daemon.lock"):
+            self.submit(self.spec("a"))
+            stale = self.call("status")
+            self.call("cancel", id="a")
+            with store.transaction(self.db, True):
+                daemon.grant(self.db, self.home, stale, time.time())
+        self.assertEqual(self.state("a"), "cancelled")
+        self.assertFalse(store.leases(self.db))
+        self.assertFalse(self.db.execute("SELECT * FROM runs").fetchall())
+
+    def test_m5_migrating_and_grant_race(self):
+        p = policy(self.home, self.settings)
+        with acquire(self.home / "daemon.lock"), ThreadPoolExecutor(1) as pool:
+            for first in ("migration", "grant"):
+                with self.subTest(first=first):
+                    spec = self.spec(first)
+                    spec["variants"]["other"] = dict(cwd="/other")
+                    with store.transaction(self.db, True):
+                        rpc.submit(self.db, [spec], p, time.time() - 61)
+                    stale = self.call("status")
+                    args = dict(id=first, to="other", successor=first + "-next")
+                    opened, start, entered = (threading.Event() for _ in range(3))
+                    def contend():
+                        db = store.connect(self.home)
+                        try:
+                            db.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+                            opened.set()
+                            self.assertTrue(start.wait(5))
+                            with store.transaction(db, True):
+                                if first == "grant":
+                                    return rpc.mutate(db, self.home, "migrate_out", args, p, time.time())
+                                daemon.grant(db, self.home, stale, time.time())
+                        finally:
+                            db.close()
+                    contender = pool.submit(contend)
+                    self.assertTrue(opened.wait(5))
+                    with store.transaction(self.db, True):
+                        start.set()
+                        self.assertTrue(entered.wait(5))
+                        self.assertFalse(contender.done())
+                        if first == "migration":
+                            result = rpc.mutate(self.db, self.home, "migrate_out", args, p, time.time())
+                            self.assertEqual(result["job"]["state"], "migrating")
+                        else:
+                            daemon.grant(self.db, self.home, stale, time.time())
+                    reply = contender.result()
+                    if first == "migration":
+                        current = self.call("status")
+                        self.assertFalse(kernel.schedule(current, current, p, time.time())["grants"])
+                        self.assertEqual(self.state(first), "migrating")
+                        self.assertFalse(self.call("info", id=first)["runs"])
+                        self.assertFalse(store.leases(self.db))
+                    else:
+                        self.assertIsNone(reply["job"])
+                        self.assertEqual(self.state(first), "starting")
+                        self.assertEqual(len(self.call("info", id=first)["runs"]), 1)
+
+    def test_probe_transition_and_weekly_retention(self):
+        now = time.time()
+        for age in (8, 6):
+            store.event(self.db, "test", "old-%d" % age, {}, {}, now - age * 86400)
+        for bad in ([0], [0], [], [0]):
+            self.gpus([0], bad=bad)
+            daemon.tick(self.db, self.home)
+        kinds = [r[0] for r in self.db.execute("SELECT kind FROM events ORDER BY id")]
+        self.assertEqual(kinds, ["old-6", "host.probe_failed", "host.probe_failed"])
+        store.event(self.db, "test", "late-old", {}, {}, now - 8 * 86400)
+        daemon.tick(self.db, self.home)
+        self.assertTrue(self.db.execute("SELECT id FROM events WHERE kind='late-old'").fetchone())
+        store.put(self.db, "last_cleanup", now - 3600)
+        daemon.tick(self.db, self.home)
+        self.assertFalse(self.db.execute("SELECT id FROM events WHERE kind='late-old'").fetchone())
+
+    def test_startup_waits_for_lock_probe(self):
+        status = self.prepared([self.spec("a", "echo ran > ran")])
+        folder = self.launch_file(status, "a")
+        for file, args, ready in [(folder / "run.lock", ("supervise", "a-1"), folder / "started.json"),
+                                  (self.home / "daemon.lock", ("daemon",), self.home / "wake")]:
+            with self.subTest(args=args):
+                with acquire(file, shared=True):
+                    child = self.start(*args)
+                    def waiting():
+                        return child.poll() is not None or any(
+                            os.path.realpath(fd) == str(file) for fd in Path("/proc/%d/fd" % child.pid).iterdir())
+                    self.until(waiting)
+                    self.assertIsNone(child.poll())
+                self.until(ready.exists)
+                if args == ("daemon",):
+                    # An exiting supervisor can touch wake before this daemon acquires its lock.
+                    self.until(lambda: file.read_text() == str(child.pid))
+
+    def test_prestart_failures_stop_after_three_relaunches(self):
+        status = self.prepared([self.spec("broken", "echo ran > ran")])
+        folder = self.launch_file(status, "broken")
+        (folder / "launch.json").write_text("{")
+        subprocess.run(NODE + ["ensure"], check=True)
+        self.reaches("broken", "failed")
+        run, = self.call("info", id="broken")["runs"]
+        self.assertEqual(run["dispatch_count"], 4)
+        self.assertIn("3 relaunches", run["reason"])
+        self.assertFalse(store.leases(self.db))
+        self.assertFalse((self.home / "ran").exists())
+
+    def test_tick_reads_one_snapshot_and_leaves_unchanged_queue(self):
+        status = self.prepared([self.spec("a"), self.spec("waiting", tags=["absent"])])
+        self.launch_file(status, "a")
+        self.assertEqual(self.start("supervise", "a-1").wait(timeout=5), 0)
+        self.db.execute("CREATE TEMP TRIGGER unchanged BEFORE UPDATE ON jobs WHEN OLD.id='waiting' "
+                        "BEGIN SELECT RAISE(ABORT,'rewrote unchanged job'); END")
+        with patch.object(probe, "snapshot", wraps=probe.snapshot) as snapshot:
+            status = daemon.tick(self.db, self.home)
+        self.assertEqual(snapshot.call_count, 1)
+        self.assertEqual([j["id"] for j in status["jobs"]], ["waiting"])
+        self.assertEqual(status["gpus"][0]["leases"], [])
+
+    def test_run_files_expire_hourly(self):
+        self.configure(log_retention_days=2)
+        self.prepared([self.spec("live")])
+        folder = self.home / "runs"
+        folder.mkdir()
+        now = time.time()
+        for rid, age in [("old", 3), ("fresh", 1), ("live-1", None)]:
+            (folder / rid).mkdir()
+            (folder / rid / "launch.json").touch()
+            log = self.home / (rid + ".log")
+            log.touch()
+            if age:
+                self.db.execute("INSERT INTO runs(run_id,log,state,ended_at) VALUES (?,?,'succeeded',?)",
+                                (rid, str(log), now - age * 86400))
+            else:
+                self.db.execute("UPDATE runs SET log=? WHERE run_id=?", (str(log), rid))
+        daemon.tick(self.db, self.home)
+        self.assertTrue((folder / "old").is_dir())
+        store.put(self.db, "last_cleanup", now - 3600)
+        daemon.tick(self.db, self.home)
+        for rid in ("old", "fresh", "live-1"):
+            self.assertEqual((folder / rid).exists(), rid != "old")
+            self.assertEqual((self.home / (rid + ".log")).exists(), rid != "old")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM runs").fetchone()[0], 3)
+
+    def test_blocked_numbers_refresh_after_thirty_seconds(self):
+        self.gpus([8000])
+        original = self.prepared([self.spec("waiting")])["jobs"][0]
+        self.db.execute("CREATE TEMP TABLE writes(reason)")
+        self.db.execute("CREATE TEMP TRIGGER changed AFTER UPDATE ON jobs BEGIN INSERT INTO writes VALUES(NEW.data); END")
+        self.gpus([8500])
+        second = daemon.tick(self.db, self.home)["jobs"][0]
+        self.assertEqual(original["blocked_reason"], second["blocked_reason"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM writes").fetchone()[0], 0)
+        with patch.object(time, "time", return_value=original["blocked_reason_at"] + 31):
+            third = daemon.tick(self.db, self.home)["jobs"][0]
+        self.assertNotEqual(third["blocked_reason"], original["blocked_reason"])
+        self.gpus([8500], bad=[0])
+        self.assertIn("probe failed", daemon.tick(self.db, self.home)["jobs"][0]["blocked_reason"])
+
+    def test_cleanup_error_leaves_tick_committed(self):
+        log = self.home / "old.log"
+        log.mkdir()  # unlink on a directory fails even when the tests run as root.
+        folder = self.home / "runs" / "old"
+        folder.mkdir(parents=True)
+        self.db.execute("INSERT INTO runs(run_id,log,state,ended_at) VALUES ('old',?,'succeeded',0)", (str(log),))
+        with patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
+            daemon.tick(self.db, self.home)
+        self.assertIn(str(log), errors.getvalue())
+        self.assertFalse(folder.exists())
+        stamp = store.meta(self.db, "last_cleanup")
+        self.assertGreater(stamp, 0)
+        self.assertEqual(self.prepared([self.spec("next")])["jobs"][0]["state"], "starting")
+        self.assertEqual(store.meta(self.db, "last_cleanup"), stamp)
+
+    def test_idle_held_and_stable_reservation_reason(self):
+        self.configure(reserve_empty=1, reserve_patience_s=600, tick_idle_s=15, tick_busy_s=2)
+        status = self.prepared([self.spec("parent"), self.spec("child", after=["parent"])])
+        jobs = {j["id"]: j for j in status["jobs"]}
+        parent, child = jobs["parent"], jobs["child"]
+        self.assertEqual((parent["state"], child["state"]), ("queued", "held"))
+        self.assertIn("reserved", parent["blocked_reason"])
+        again = daemon.tick(self.db, self.home)
+        self.assertEqual(next(j["blocked_reason"] for j in again["jobs"] if j["id"] == "parent"),
+                         parent["blocked_reason"])
+        self.assertEqual(daemon.tick_interval(dict(status, jobs=[child])), 15)
+        self.assertEqual(daemon.tick_interval(status), 2)
+        self.assertFalse((self.home / "snapshot.json").exists())

@@ -1,0 +1,55 @@
+{
+  "name": "gpu-turbo",
+  "version": "0.1.0",
+  "description": "GPU/CPU fleet scheduler for coding agents: submit jobs with gtb, it picks hosts and GPUs, shares cards, queues, wakes the agent, and pushes idle capacity.",
+  "skills": "./skills/",
+  "hooks": {
+    "hooks": {
+      "SessionStart": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "\"${PLUGIN_ROOT}/bin/gtb\" hook --host codex SessionStart",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      "UserPromptSubmit": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "\"${PLUGIN_ROOT}/bin/gtb\" hook --host codex UserPromptSubmit",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      "PreToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "\"${PLUGIN_ROOT}/bin/gtb\" hook --host codex PreToolUse",
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "\"${PLUGIN_ROOT}/bin/gtb\" hook --host codex Stop",
+              "timeout": 10
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

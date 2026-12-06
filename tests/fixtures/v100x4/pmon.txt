@@ -1,0 +1,6 @@
+# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command 
+# Idx           #    C/G      %      %      %      %      %      %    name 
+    0       2162     G      0      0      -      -      -      -    Xorg           
+    1       2162     G      0      0      -      -      -      -    Xorg           
+    2       2162     G      0      0      -      -      -      -    Xorg           
+    3       2162     G      0      0      -      -      -      -    Xorg           

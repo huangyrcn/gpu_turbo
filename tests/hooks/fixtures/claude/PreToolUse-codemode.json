@@ -1,0 +1,17 @@
+{
+ "session_id": "00000002-0000-4000-8000-000000000002",
+ "transcript_path": "/home/me/.agent/transcripts/00000002-0000-4000-8000-000000000002.jsonl",
+ "cwd": "/work/proj",
+ "scratchpad_dir": "/tmp/scratchpad",
+ "prompt_id": "00000003-0000-4000-8000-000000000003",
+ "permission_mode": "auto",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "gtspikeprobe"
+ },
+ "tool_use_id": "00000004-0000-4000-8000-000000000004"
+}

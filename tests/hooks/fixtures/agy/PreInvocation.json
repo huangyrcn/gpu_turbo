@@ -1,0 +1,15 @@
+{
+ "artifactDirectoryPath": "/home/me/.gemini/antigravity-cli/brain/00000001-0000-4000-8000-000000000001",
+ "conversationId": "00000001-0000-4000-8000-000000000001",
+ "cwd": "/work/proj",
+ "hookEventName": "PreInvocation",
+ "initialNumSteps": 1,
+ "invocationNum": 0,
+ "lastUserInput": "Run the sweep on the GPU fleet.",
+ "modelName": "gemini-4-neon-xhigh",
+ "rootConversationId": "00000001-0000-4000-8000-000000000001",
+ "transcriptPath": "/home/me/.agent/transcripts/00000001-0000-4000-8000-000000000001.jsonl",
+ "workspacePaths": [
+  "/work/proj"
+ ]
+}

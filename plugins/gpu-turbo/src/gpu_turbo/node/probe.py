@@ -1,0 +1,140 @@
+import json
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import time
+
+from gpu_turbo import kernel
+from gpu_turbo.kernel.accounting import ACTIVE
+from gpu_turbo.kernel.schedule import requested_cpus
+from . import store
+from .common import VERSION, locked, read_json
+
+PROC = Path("/proc")
+APPS = "--query-compute-apps=gpu_uuid,pid,used_memory"
+GPU = "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu"
+FORMAT = "--format=csv,noheader,nounits"
+
+
+def nonce_of(pid):
+    for var in (PROC / str(pid) / "environ").read_bytes().split(b"\0"):
+        if var.startswith(b"GPU_TURBO_NONCE="):
+            return os.fsdecode(var[16:])
+    return None
+
+
+def service_pids(home, runs):
+    pids = set()
+    lock = home / "daemon.lock"
+    if locked(lock):
+        owner = lock.read_text()
+        if owner.isdecimal():
+            pids.add(int(owner))
+    for r in runs:
+        folder = home / "runs" / r["run_id"]
+        started = folder / "started.json"
+        if started.is_file() and locked(folder / "run.lock"):
+            pids.add(read_json(started)["pid"])
+    return pids
+
+
+def processes(nonces, gpu_pids, excluded):
+    result = {}
+    paths = PROC.iterdir() if nonces else (PROC / str(pid) for pid in gpu_pids)
+    for path in paths:
+        if not path.name.isdecimal():
+            continue
+        pid = int(path.name)
+        try:
+            uid = path.stat().st_uid
+            if pid in gpu_pids:
+                try:
+                    user = pwd.getpwuid(uid).pw_name
+                except KeyError:
+                    user = str(uid)
+                result[path.name] = dict(user=user)
+            if uid != os.getuid() or not nonces or pid in excluded:
+                continue
+            nonce = nonce_of(pid)
+            if nonce in nonces:
+                fields = (path / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+                result.setdefault(path.name, {}).update(nonce=nonce, start=fields[19],
+                    ticks=int(fields[11]) + int(fields[12]), rss=int(fields[21]))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return result
+
+
+def measure(p, previous, runs, excluded):
+    smi = os.environ.get("GPU_TURBO_NVIDIA_SMI", "nvidia-smi")
+    failures = []
+
+    def query(*args):
+        try:
+            return subprocess.run([smi] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  check=True, timeout=p["probe_timeout_s"]).stdout.decode(errors="replace")
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, FileNotFoundError) as exc:
+            failures.append(str(exc))
+            return None
+
+    first = query(APPS, FORMAT)
+    gpu = query(GPU, FORMAT)
+    second = query(APPS, FORMAT)
+    pmon = query("pmon", "-c", "1", "-s", "u")
+    cards = kernel.parse_gpus(first, gpu, second, pmon, previous.get("cards", []))
+    failures.extend("unhealthy GPU %s" % c["index"] for c in cards if not c["healthy"])
+    mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
+    with (PROC / "stat").open() as counters:
+        stat = kernel.parse_stat(counters.readline(), os.cpu_count())
+    procs = processes({r["nonce"] for r in runs}, {a["pid"] for c in cards for a in c["apps"]}, excluded)
+    now = time.monotonic()
+    if previous:
+        cpu = kernel.cpu_sample(previous["stat"], stat, previous["cpu"]["busy_ema"], 0.5)
+    else:
+        cpu = kernel.cpu_sample(dict(ticks=0, idle=0), stat, 0, 1)
+    usage = {}
+    for pid, proc in procs.items():
+        if "nonce" not in proc:
+            continue
+        u = usage.setdefault(proc["nonce"], dict(observed_cpus=0, observed_rss_mib=0))
+        u["observed_rss_mib"] += proc["rss"] * os.sysconf("SC_PAGE_SIZE") / 1048576
+        old = previous.get("procs", {}).get(pid, {})
+        if old.get("start") == proc["start"] and old.get("nonce") == proc["nonce"]:
+            u["observed_cpus"] += (proc["ticks"] - old["ticks"]) / os.sysconf("SC_CLK_TCK") / (now - previous["clock"])
+    return dict(ts=time.time(), clock=now, stat=stat, cpu=cpu, mem=mem, cards=cards, procs=procs,
+                usage=usage, failures=failures, no_gpus=gpu is not None and not gpu.strip() and not cards)
+
+
+def snapshot(db, home, p, raw):
+    jobs = store.jobs(db, "WHERE state IN " + store.LIVE)
+    runs = db.execute("SELECT nonce,job_id,started_at FROM runs WHERE ended_at IS NULL").fetchall()
+    nonces = {r["nonce"]: r["job_id"] for r in runs}
+    starts = {r["job_id"]: r["started_at"] for r in runs}
+    usage = {j: raw["usage"].get(n, {}) for n, j in nonces.items()}
+    by_id = {j["id"]: j for j in jobs}
+    for job in jobs:
+        job.update(usage.get(job["id"], {}))
+    leases = store.leases(db)
+    for lease in leases:
+        j = by_id[lease["job"]]
+        lease.update(run=j["run"], name=j["name"], session=j["session"], started_at=starts.get(j["id"]))
+    gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
+    drains = store.meta(db, "drains", {})
+    gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]
+    capacity = kernel.account_host(raw["cpu"], raw["mem"], jobs, p)
+    return dict(capacity, host=p["host"], ts=raw["ts"], boot_id=(PROC / "sys/kernel/random/boot_id").read_text().strip(),
+                version=VERSION, daemon_alive=locked(home / "daemon.lock"), policy=p, jobs=jobs, gpus=gpus,
+                no_gpus=raw.get("no_gpus", False),
+                profiles={r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM profiles")},
+                last_grant_at=store.meta(db, "last_grant_at", {}))
+
+
+def public_snapshot(status):
+    # Expose this host's default for planning while keeping the submitted request intact.
+    for job in status["jobs"]:
+        if job["res"]["cpus"] is None:
+            job["default_cpus"] = True
+            job["res"] = dict(job["res"], cpus=job.get("granted_cpus") if job["state"] in ACTIVE
+                              else requested_cpus(job, status))
+    return status

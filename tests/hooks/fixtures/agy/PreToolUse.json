@@ -1,0 +1,23 @@
+{
+ "artifactDirectoryPath": "/home/me/.gemini/antigravity-cli/brain/00000001-0000-4000-8000-000000000001",
+ "conversationId": "00000001-0000-4000-8000-000000000001",
+ "cwd": "/work/proj",
+ "hookEventName": "PreToolUse",
+ "lastUserInput": "Run the sweep on the GPU fleet.",
+ "modelName": "gemini-4-neon-xhigh",
+ "rootConversationId": "00000001-0000-4000-8000-000000000001",
+ "stepIdx": 5,
+ "toolCall": {
+  "args": {
+   "CommandLine": "which gtspikeprobe",
+   "WaitMsBeforeAsync": 5000,
+   "toolSummary": "Check gtspikeprobe path"
+  },
+  "id": "call_0001",
+  "name": "run_command"
+ },
+ "transcriptPath": "/home/me/.agent/transcripts/00000001-0000-4000-8000-000000000001.jsonl",
+ "workspacePaths": [
+  "/work/proj"
+ ]
+}

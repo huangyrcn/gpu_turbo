@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+p=$0
+while [ -L "$p" ]; do
+    target=$(readlink "$p")
+    case $target in
+        /*) p=$target ;;
+        *) p=$(dirname "$p")/$target ;;
+    esac
+done
+root=$(CDPATH='' cd -P "$(dirname "$p")/.." && pwd)
+exec python3 -I -B -S -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from gpu_turbo.__main__ import main; sys.exit(main())' "$root/src" "$@"

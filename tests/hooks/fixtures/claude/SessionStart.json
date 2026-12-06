@@ -1,0 +1,9 @@
+{
+ "session_id": "00000008-0000-4000-8000-000000000008",
+ "transcript_path": "/home/me/.agent/transcripts/00000008-0000-4000-8000-000000000008.jsonl",
+ "cwd": "/work/proj",
+ "scratchpad_dir": "/tmp/scratchpad",
+ "hook_event_name": "SessionStart",
+ "source": "startup",
+ "model": "claude-sonnet-5-5"
+}
