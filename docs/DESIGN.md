@@ -319,22 +319,22 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 
 恢复：任何 controller 的 pump 看到 A 上的 `migrating`，就用记录的 `j2` 和 `B` 执行第 2、3 步；B 不可达就保持 `migrating`。没有回滚路径。`info` / `wait` 遇到 `moved` 沿后继链跟到当前所在机器；展示时写作 `j2 (was j)`。
 
-### 8.5 每卡 MPS（主机策略 `mps`，默认关）
+### 8.5 每卡 MPS（主机策略 `mps`，默认开）
 
-gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运行的，小 kernel 的任务互相等。CUDA MPS 让同一张卡上的多个进程真正并发，还能给每个客户端设显存上限。开启后，宿主机 daemon 给每张需要的卡起一个属于本账号的 MPS control daemon，单卡任务都接进去。
+gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运行的，小 kernel 的任务互相等。CUDA MPS 让同一张卡上的多个进程真正并发，还能给每个客户端设显存上限。0.2.13 起默认开启（不想要的主机设 `mps: false`），宿主机 daemon 给每张需要的卡起一个属于本账号的 MPS control daemon，单卡任务都接进去。
 
 - **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
 - **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
 - **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
-- **显存上限**：`mps_mem_limit`（默认 true）且任务声明了 `--vram` → `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（照常按 §6.5 处理）。上限包含客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的显存、也就是 gtb 记账的口径一致；所以 `--vram` 要按实测峰值填，不能只算数据。上限在启动时定下，之后 lease 因“越界只升不降”变大也不会放宽。没声明 `--vram` 的任务不设上限（它的预留会瘦身，不能拿来封顶）。
+- **显存上限**：`mps_mem_limit`（默认 false；不开时，超出预留的任务照旧按 lease 越界处理，不会因此 OOM）且任务声明了 `--vram` → `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（照常按 §6.5 处理）。上限包含客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的显存、也就是 gtb 记账的口径一致；所以 `--vram` 要按实测峰值填，不能只算数据。上限在启动时定下，之后 lease 因“越界只升不降”变大也不会放宽。没声明 `--vram` 的任务不设上限（它的预留会瘦身，不能拿来封顶）。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
 - **观测**：`gtb status` 在开着 MPS 的卡和走 MPS 的 lease 后面标 `mps`；快照字段见附录 A.1。
 
 | 主机策略 | 默认 | 含义 |
 |---|---|---|
-| `mps` | false | 开启每卡 MPS |
+| `mps` | true | 开启每卡 MPS |
 | `mps_idle_stop_s` | 600 | 卡上没有 MPS run 多久后停掉 control daemon |
-| `mps_mem_limit` | true | 有 `--vram` 时按预留设 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` |
+| `mps_mem_limit` | false | 有 `--vram` 时按预留设 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` |
 | `mps_dir` | `<状态目录>/mps` | pipe 与日志目录的根；Unix socket 路径限 ~107 字节，过长就改短 |
 
 ## 9. controller（Mac 端）
@@ -363,7 +363,7 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 }
 ```
 
-`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：已授予任务按 max(声明的 `--mem`, 实测 RSS) 累加，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与没开 MPS 的 0.2.12 宿主机配合；要开启 MPS，controller 须先升到 0.2.12。
+`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：已授予任务按 max(声明的 `--mem`, 实测 RSS) 累加，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
 
 ### 9.2 项目档案 `.gpu-turbo.json`（仓库根）
 
