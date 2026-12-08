@@ -11,14 +11,14 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.12"
+VERSION = "0.2.13"
 DEFAULTS = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_mib=256,
                 squeeze_foreign=True, reserve_empty=0, reserve_patience_s=600, starvation_after_s=600,
                 gpus_allowed=None, elastic=True, cpu_reserve=2, mem_reserve_mib=8192, mem_limit_mib=None,
                 tags=[], tick_busy_s=2,
                 tick_idle_s=15, log_retention_days=7, claim_ttl_s=600, settle_min_s=180, settle_window_s=300,
                 probe_timeout_s=10, idle_warn_s=900, term_grace_s=30, supervisor_retry_s=30,
-                mps=False, mps_idle_stop_s=600, mps_mem_limit=True, mps_dir=None)
+                mps=True, mps_idle_stop_s=600, mps_mem_limit=False, mps_dir=None)
 
 
 def home_dir():
@@ -81,12 +81,12 @@ def policy(home, overrides):
 
 
 # Policy fields added in 0.2.12. At their defaults they stay out of the hash, so 0.2.11
-# controllers, which do not know them, still match a node that has not turned them on.
-HASH_OPTIONAL = dict(mps=False, mps_idle_stop_s=600, mps_mem_limit=True, mps_dir=None)
+# controllers, which do not know them, still match a node that keeps them at the defaults.
+HASH_OPTIONAL = ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")
 
 
 def policy_hash(p):
-    p = {k: v for k, v in p.items() if not (k in HASH_OPTIONAL and v == HASH_OPTIONAL[k])}
+    p = {k: v for k, v in p.items() if not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
     return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

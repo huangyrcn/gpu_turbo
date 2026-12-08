@@ -47,7 +47,7 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.settings = dict(host="test", tick_busy_s=0.12, tick_idle_s=0.12, claim_ttl_s=60,
                              term_grace_s=0.2, probe_timeout_s=2, supervisor_retry_s=0.3,
-                             cpu_reserve=0, mem_reserve_mib=0)
+                             cpu_reserve=0, mem_reserve_mib=0, mps=False)
         self.configure()
         self.gpus([0])
         self.db = store.connect(self.home)
@@ -804,7 +804,7 @@ class RuntimeTests(unittest.TestCase):
         env = patch.dict(os.environ, GPU_TURBO_MPS_CONTROL=control)
         env.start()
         self.addCleanup(env.stop)
-        self.configure(mps=True, **values)
+        self.configure(**dict(dict(mps=True, mps_mem_limit=True), **values))
 
     def mps_calls(self, op=None):
         path = self.home / "mps-calls.jsonl"
@@ -907,7 +907,9 @@ class RuntimeTests(unittest.TestCase):
         old = {k: v for k, v in p.items() if k not in ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")}
         digest = hashlib.sha256(json.dumps(old, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.assertEqual(policy_hash(p), digest)
-        self.assertNotEqual(policy_hash(policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2, mps=True))), digest)
+        self.assertEqual((p["mps"], p["mps_mem_limit"]), (True, False))  # MPS on by default, no hard cap
+        for changed in (dict(mps=False), dict(mps_mem_limit=True)):
+            self.assertNotEqual(policy_hash(policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2, **changed))), digest)
 
     def test_mem_limit_policy_field(self):
         self.assertIsNone(policy(self.home, {})["mem_limit_mib"])
