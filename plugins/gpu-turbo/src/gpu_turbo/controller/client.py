@@ -404,6 +404,8 @@ class Client:
                                      policy_hash(self.policy(h)))
         checks["ok"] = all(checks[k] for k in ("ssh", "flock", "daemon", "nvidia_smi", "crontab", "policy_hash"))
         checks["ok"] &= checks["python"] >= [3, 8] and checks["version"] == VERSION
+        if self.policy(h).get("mps"):
+            checks["ok"] &= checks.get("mps_control", False)
         self.build_warning(h, checks, checks)
         return checks
 

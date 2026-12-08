@@ -21,7 +21,7 @@ def normalize(spec, p, now):
     jid = identifier(spec["id"])
     kind = spec.get("kind", "batch")
     check(kind in ("reserve", "batch"), "invalid kind")
-    res = dict(gpus=[1, 1], vram_mib=None, exclusive=False, light=False, cpus=None, mem_mib=0)
+    res = dict(gpus=[1, 1], vram_mib=None, exclusive=False, light=False, cpus=None, mem_mib=0, mps=True)
     res.update(spec["res"])
     gpus = res["gpus"]
     check(isinstance(gpus, list) and len(gpus) == 2 and all(type(n) is int for n in gpus)
@@ -31,7 +31,7 @@ def normalize(spec, p, now):
     for k in ("cpus", "vram_mib", "mem_mib"):
         v = res[k]
         check(v is None and k != "mem_mib" or type(v) is int and v >= 0, "invalid " + k)
-    for k in ("light", "exclusive"):
+    for k in ("light", "exclusive", "mps"):
         check(type(res[k]) is bool, "invalid " + k)
     variants = spec["variants"]
     check(isinstance(variants, dict) and p["host"] in variants, "no variant for " + p["host"])

@@ -22,6 +22,7 @@ from gpu_turbo.node.supervisor import LIBC
 
 NODE = [sys.executable, "-m", "gpu_turbo", "node"]
 FAKE = str(Path(__file__).with_name("fake_smi.py").resolve())
+FAKE_MPS = str(Path(__file__).with_name("fake_mps.py").resolve())
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux /proc, flock and subreaper")
@@ -795,3 +796,115 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(daemon.tick_interval(dict(status, jobs=[child])), 15)
         self.assertEqual(daemon.tick_interval(status), 2)
         self.assertFalse((self.home / "snapshot.json").exists())
+
+    # ---- host MPS (node/mps.py) ----
+
+    def mps_on(self, control=FAKE_MPS, **values):
+        env = patch.dict(os.environ, GPU_TURBO_MPS_CONTROL=control)
+        env.start()
+        self.addCleanup(env.stop)
+        self.configure(mps=True, **values)
+
+    def mps_calls(self, op=None):
+        path = self.home / "mps-calls.jsonl"
+        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [c for c in calls if op is None or c["op"] == op]
+
+    def environment(self, name):
+        return dict(line.split("=", 1) for line in (self.home / name).read_text().splitlines() if "=" in line)
+
+    def test_mps_single_card_jobs_share_one_daemon(self):
+        self.mps_on()
+        jobs = [self.spec(jid, "env > %s.env" % jid) for jid in ("a", "b")]
+        for j in jobs:
+            j["res"]["vram_mib"] = 4096
+        self.submit(*jobs)
+        self.reaches("a", "succeeded")
+        self.reaches("b", "succeeded")
+        pipe = str(self.home / "mps" / "0" / "pipe")
+        for jid in ("a", "b"):
+            env = self.environment(jid + ".env")
+            self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["GPU_TURBO_GPUS"], env["GPU_TURBO_MPS"]), ("GPU-0", "0", "1"))
+            self.assertEqual(env["CUDA_MPS_PIPE_DIRECTORY"], pipe)
+            self.assertEqual(env["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"], "0=%sM" % env["GPU_TURBO_VRAM_MIB"])
+        start, = self.mps_calls("start")
+        self.assertEqual((start["cvd"], start["pipe"]), ("GPU-0", pipe))
+        # The control daemon execs the server from its PATH; Debian keeps the server in /usr/sbin.
+        self.assertEqual(start["path"].split(":")[:1], [str(Path(FAKE_MPS).parent)])
+        self.assertIn("/usr/sbin", start["path"].split(":"))
+
+    def test_mps_skips_multi_card_exclusive_opt_out_and_disabled_hosts(self):
+        self.gpus([0, 0])
+        self.mps_on()
+        multi = self.spec("multi", "env > multi.env", res=dict(gpus=[2, 2], vram_mib=4096, cpus=1))
+        excl = self.spec("excl", "env > excl.env", res=dict(gpus=[1, 1], vram_mib=4096, cpus=1, exclusive=True))
+        out = self.spec("out", "env > out.env", res=dict(gpus=[1, 1], vram_mib=4096, cpus=1, mps=False))
+        free = self.spec("free", "env > free.env", res=dict(gpus=[1, 1], cpus=1))
+        self.submit(multi, excl, out, free)
+        for jid in ("multi", "excl", "out", "free"):
+            self.reaches(jid, "succeeded")
+        self.assertEqual(sorted(self.environment("multi.env")["CUDA_VISIBLE_DEVICES"].split(",")), ["0", "1"])
+        for jid in ("multi", "excl", "out"):
+            env = self.environment(jid + ".env")
+            self.assertEqual(env["GPU_TURBO_MPS"], "0")
+            self.assertNotIn("CUDA_MPS_PIPE_DIRECTORY", env)
+        free = self.environment("free.env")
+        self.assertEqual(free["GPU_TURBO_MPS"], "1")
+        self.assertNotIn("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT", free)  # no --vram, no hard cap
+        self.configure(mps=False)
+        self.submit(self.spec("off", "env > off.env", res=dict(gpus=[1, 1], vram_mib=4096, cpus=1)))
+        self.reaches("off", "succeeded")
+        self.assertEqual(self.environment("off.env")["GPU_TURBO_MPS"], "0")
+        bad = self.call("submit", jobs=[self.spec("bad", res=dict(gpus=[1, 1], cpus=1, mps="no"))])["jobs"]
+        self.assertEqual(bad[0]["status"], "rejected")
+
+    def test_mps_unavailable_runs_job_without_it(self):
+        self.mps_on(control=str(self.home / "missing-mps-control"))
+        self.submit(self.spec("a", "env > a.env"))
+        self.reaches("a", "succeeded")
+        env = self.environment("a.env")
+        self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["GPU_TURBO_MPS"]), ("0", "0"))
+        self.assertFalse([k for k in env if k.startswith("CUDA_MPS_")])
+        kind, data = self.db.execute("SELECT kind,data FROM events WHERE job='a' AND kind LIKE 'mps.%'").fetchone()
+        self.assertEqual((kind, json.loads(data)["gpu_uuid"]), ("mps.unavailable", "GPU-0"))
+        launch = json.loads(self.db.execute("SELECT launch FROM runs WHERE job_id='a'").fetchone()[0])
+        self.assertNotIn("mps", launch)
+
+    def test_mps_daemon_is_adopted_after_restart_and_stopped_when_idle(self):
+        self.mps_on()
+        self.submit(self.spec("a", ":"))
+        self.reaches("a", "succeeded")
+        self.stop()
+        self.submit(self.spec("b", ":"))
+        self.reaches("b", "succeeded")
+        self.assertEqual(len(self.mps_calls("start")), 1)  # the new daemon reused the running one
+        self.stop()
+        self.configure(mps_idle_stop_s=0.3)
+        self.call("status")  # any request starts the daemon
+        self.until(lambda: self.mps_calls("quit"))
+        self.submit(self.spec("c", ":"))
+        self.reaches("c", "succeeded")
+        self.assertEqual(len(self.mps_calls("start")), 2)
+
+    def test_mps_server_is_overhead_and_clients_stay_accounted(self):
+        self.mps_on()
+        self.submit(self.spec("a", "echo $$ > a.pid; while [ ! -f finish ]; do sleep .05; done"))
+        self.reaches("a", "running")
+        client = int(self.until(lambda: (self.home / "a.pid").exists() and (self.home / "a.pid").read_text().strip()))
+        server = int((self.home / "mps" / "0" / "pipe" / "control.pid").read_text())
+        # Real pmon credits MPS work to the server and shows "-" for its clients.
+        self.gpus([530], util=[40], apps="GPU-0, %d, 30\nGPU-0, %d, 500" % (server, client),
+                  pmon="    0 %d C 40 3 - - - - nvidia-cuda-mps\n    0 %d M+C - - - - - - bash" % (server, client))
+        self.until(lambda: self.call("status")["gpus"][0]["mps"])
+        card = self.call("status")["gpus"][0]
+        self.assertEqual((card["external_mib"], card["external"]), (0, []))
+        lease, = card["leases"]
+        self.assertEqual((lease["mps"], lease["observed_mib"], lease["util"]), (True, 500, 40))
+
+    def test_mps_policy_fields(self):
+        p = policy(self.home, dict(mps=True, mps_idle_stop_s=30, mps_mem_limit=False, mps_dir="/run/x"))
+        self.assertEqual((p["mps"], p["mps_idle_stop_s"], p["mps_mem_limit"], p["mps_dir"]), (True, 30, False, "/run/x"))
+        self.assertIsNone(policy(self.home, dict(mps_dir=None))["mps_dir"])
+        for bad in (dict(mps="yes"), dict(mps_dir="relative"), dict(mps_idle_stop_s=-1), dict(mps_mem_limit=1)):
+            with self.assertRaises(ValueError):
+                policy(self.home, bad)

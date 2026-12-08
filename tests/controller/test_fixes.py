@@ -162,6 +162,18 @@ class ControllerFixes(ControllerFixture):
         self.assertEqual([h for h, _ in seen], ["a"])
         self.assertTrue(0 < seen[0][1] <= 2)
 
+    def test_no_mps_opts_a_job_out(self):
+        mps = lambda row: self.client.info(row["id"])[1]["job"]["res"]["mps"]
+        default, = self.call("submit", "--", "true")["jobs"]
+        out, = self.call("submit", "--no-mps", "--", "true")["jobs"]
+        self.assertEqual((mps(default), mps(out)), (True, False))
+        path = self.dir / "mps.jsonl"
+        path.write_text('{"command":"true","no_mps":"true"}\n{"command":"true","no_mps":"false"}\n')
+        yes, no = self.call("submit", "-f", str(path))["jobs"]
+        self.assertEqual((mps(yes), mps(no)), (False, True))
+        path.write_text('{"command":"true","no_mps":"maybe"}\n')
+        self.assertIn("invalid no_mps", self.call("submit", "-f", str(path), code=2)["error"])
+
     def test_jsonl_profile_ids_identity_and_project_filter(self):
         path = self.dir / "jobs.jsonl"
         path.write_text('{"command":"python a1.py","retries_oom":"3","exclusive":"true","env":"K=V","cpus":"8"}\n')

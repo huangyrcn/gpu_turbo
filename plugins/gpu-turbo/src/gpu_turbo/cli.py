@@ -75,6 +75,7 @@ def parser():
         q.add_argument("--vram", metavar="SIZE")
         q.add_argument("--exclusive", action="store_true")
         q.add_argument("--light", action="store_true")
+        q.add_argument("--no-mps", action="store_true", help="不走主机的 MPS（仅对开启 MPS 的主机有意义）")
         q.add_argument("--cpus", type=int)
         q.add_argument("--mem", default="0", metavar="SIZE")
         q.add_argument("--tag", action="append", default=[])
@@ -172,6 +173,9 @@ def job_spec(opt, ctx, client, index, group):
                         exclusive=opt.exclusive, light=opt.light, vram_mib=mib(opt.vram) if opt.vram else None),
                time_limit_s=duration(opt.time_limit) if opt.time_limit else None,
                idle_timeout_s=duration(opt.idle_timeout) if opt.idle_timeout else None)
+    if opt.no_mps:
+        # Sent only to opt out, so requests to hosts without MPS stay unchanged.
+        job["res"]["mps"] = False
     if cmd and not opt.name:
         job["profile"] = job["project"] + "/" + local.digest(re.sub(r"\d+", "#", cmd))[:16]
     if cmd:
@@ -203,7 +207,7 @@ def specs(a, ctx, client):
                         check(type(val) in (int, str), "invalid " + key)
                         row[key] = int(val)
                         check(row[key] >= 0, "invalid " + key)
-                    elif key in ("exclusive", "light", "sync"):
+                    elif key in ("exclusive", "light", "sync", "no_mps"):
                         check(str(val).lower() in ("true", "false"), "invalid " + key)
                         row[key] = str(val).lower() == "true"
                     elif key in ("tag", "env"):

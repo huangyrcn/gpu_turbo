@@ -101,15 +101,15 @@ def status(hosts):
         if "warning" in s:
             lines.append("  " + s["warning"])
         for g in s["gpus"]:
-            lines.append("  GPU%d %-6s total=%s free=%s sched=%s external=%s MiB" % (
+            lines.append("  GPU%d %-6s total=%s free=%s sched=%s external=%s MiB%s" % (
                 g["index"], g["class"] if g["allowed"] else "closed (policy)", g["total_mib"],
-                g["free_mib"], g["sched_free_mib"], g["external_mib"]))
+                g["free_mib"], g["sched_free_mib"], g["external_mib"], "  mps" if g.get("mps") else ""))
             for l in g["leases"]:
                 util = "%s%%" % l["util"] if l.get("util") is not None else "unknown"
                 elapsed = field("runtime", age(now - l["started_at"])) if l.get("started_at") is not None else ""
                 lines.append("    %s (%s) project=%s session=%s reserved=%s used=%s peak=%s util=%s since=%s%s" % (
                     l["job"], l["name"], l["project"], l["session"], gib(l["reserved_mib"]), gib(l["observed_mib"]),
-                    gib(l["peak_mib"]), util, stamp(l["granted_at"]), elapsed))
+                    gib(l["peak_mib"]), util, stamp(l["granted_at"]), elapsed) + ("  mps" if l.get("mps") else ""))
             lines.extend("    external %s:%s %sMiB" % (p["user"], p["pid"], p["used_mib"]) for p in g["external"])
         queued = [j for j in s["jobs"] if j["state"] in ("held", "queued")]
         if queued:

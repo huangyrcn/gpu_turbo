@@ -73,6 +73,7 @@ gtb submit [-H a,b] [--gpus N|MIN-MAX] [--vram 20G] [--cpus N] [--mem 32G] [--na
   报大了（建议值比预留小 2G 及以上）或者没声明 `--vram` 时才有这一行。实在估不了就不给，调度器会先给整卡，等任务稳定后缩到实测峰值附近，再让别的任务进来。
 - 纯 CPU 任务用 `--gpus 0`，再按需要加 `--cpus` / `--mem`。
 - 常驻且计算量轻的服务加 `--light`，调度器会优先把它和别的任务合到同一张卡上。
+- 开了 MPS 的机器上（`gtb status` 里卡后面标 `mps`），单卡任务默认接入这张卡的 MPS，和同卡的任务真正并发。这时 `GPU_TURBO_MPS=1`，`CUDA_VISIBLE_DEVICES` 是 GPU UUID 而不是编号（同样不要覆盖；要编号看 `GPU_TURBO_GPUS`）；声明了 `--vram` 的任务超出预留会直接 CUDA OOM。任务自己起 MPS、用 CUDA IPC，或在 MPS 下出问题时，加 `--no-mps`。
 - `gtb run` = submit + 等它跑完 + 跟日志，只适合几分钟内就能跑完、而你马上要结果的活。
 
 ## waiter

@@ -1,0 +1,160 @@
+"""Host-level CUDA MPS: one control daemon per GPU, started on demand by the node daemon.
+
+The daemons outlive the node daemon (they serve running clients), so every call works from the
+pipe directory alone: a control daemon that answers on its pipe is reused, anything else is stale.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from .common import service_env
+
+CONTROL = "nvidia-cuda-mps-control"
+SERVER = "nvidia-cuda-mps-server"
+# Debian installs the server in /usr/sbin, which a normal user's PATH does not include. The control
+# daemon finds the server on its PATH, and a server it cannot exec dies before writing any log.
+SEARCH = ("/usr/sbin", "/usr/bin", "/usr/local/cuda/bin")
+PIPE_ENV = b"CUDA_MPS_PIPE_DIRECTORY="
+
+
+class Unavailable(Exception):
+    pass
+
+
+def search_path(first=None):
+    dirs = [first] + os.environ.get("PATH", os.defpath).split(os.pathsep) + list(SEARCH)
+    return os.pathsep.join(dict.fromkeys(d for d in dirs if d))
+
+
+def control():
+    path = os.environ.get("GPU_TURBO_MPS_CONTROL") or shutil.which(CONTROL, path=search_path())
+    if not path:
+        raise Unavailable(CONTROL + " not found")
+    return path
+
+
+def root(home, p):
+    return Path(p.get("mps_dir") or home / "mps")
+
+
+def folder(home, p, uuid):
+    # Unix socket paths are limited to ~107 bytes, so the directory uses a short form of the UUID.
+    return root(home, p) / uuid.split("-", 1)[-1][:8]
+
+
+def variables(home, p, uuid):
+    d = folder(home, p, uuid)
+    return dict(CUDA_MPS_PIPE_DIRECTORY=str(d / "pipe"), CUDA_MPS_LOG_DIRECTORY=str(d / "log"))
+
+
+def client_env(home, p, lease, limit):
+    """Environment for a job that uses the card's MPS. MPS clients must name the GPU by UUID:
+    the server only sees its own card, so a physical index does not resolve."""
+    env = dict(variables(home, p, lease["gpu_uuid"]), CUDA_VISIBLE_DEVICES=lease["gpu_uuid"], GPU_TURBO_MPS="1")
+    if limit:
+        env["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = "0=%dM" % lease["reserved_mib"]
+    return env
+
+
+def without(spec):
+    """The same launch without MPS, for a card whose MPS could not be started."""
+    env = {k: v for k, v in spec["env"].items() if not k.startswith("CUDA_MPS_")}
+    env.update(CUDA_VISIBLE_DEVICES=env["GPU_TURBO_GPUS"], GPU_TURBO_MPS="0")
+    return dict({k: v for k, v in spec.items() if k != "mps"}, env=env)
+
+
+def send(home, p, uuid, command, timeout=10):
+    env = dict(service_env(), **variables(home, p, uuid))
+    return subprocess.run([control()], input=command + "\n", env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=timeout)
+
+
+def alive(home, p, uuid):
+    if not (folder(home, p, uuid) / "pipe").is_dir():
+        return False
+    try:
+        return send(home, p, uuid, "get_server_list").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def start(home, p, uuid):
+    """Make sure the card's control daemon is running; raise Unavailable if it cannot be."""
+    if alive(home, p, uuid):
+        return False
+    d = folder(home, p, uuid)
+    pipe, log = d / "pipe", d / "log"
+    if len(str(pipe / "control")) > 100:
+        raise Unavailable("MPS pipe path too long: " + str(pipe))
+    binary = control()
+    path = search_path(os.path.dirname(binary))
+    if not shutil.which(SERVER, path=path):
+        raise Unavailable(SERVER + " not found")
+    # Left over from a crash or reboot: a fresh control daemon refuses to reuse stale pipes.
+    shutil.rmtree(pipe, ignore_errors=True)
+    for sub in (pipe, log):
+        sub.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (d / "uuid").write_text(uuid)
+    env = dict(service_env(), CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=uuid, PATH=path,
+               **variables(home, p, uuid))
+    try:
+        r = subprocess.run([binary, "-d"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=10, start_new_session=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Unavailable("cannot start MPS: %s" % exc) from exc
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        if alive(home, p, uuid):
+            return True
+        time.sleep(0.1)
+    raise Unavailable("MPS control daemon did not answer (exit %s %s); see %s" % (
+        r.returncode, r.stdout.strip()[-200:], log / "control.log"))
+
+
+def stop(home, p, uuid):
+    """Ask the control daemon to quit. It waits for any remaining clients before exiting."""
+    if alive(home, p, uuid):
+        send(home, p, uuid, "quit")
+
+
+def started(home, p):
+    """UUIDs of cards that have (or had) a control daemon under this host's MPS directory."""
+    base = root(home, p)
+    if not base.is_dir():
+        return []
+    return [(d / "uuid").read_text() for d in sorted(base.iterdir()) if (d / "uuid").is_file()]
+
+
+def reap(home, p, in_use, idle, now):
+    """Stop control daemons that served no run for mps_idle_stop_s. `idle` maps UUID -> idle since."""
+    for uuid in started(home, p):
+        if uuid in in_use:
+            idle.pop(uuid, None)
+            continue
+        since = idle.setdefault(uuid, now)
+        if now - since >= p["mps_idle_stop_s"] or not p["mps"]:
+            try:
+                stop(home, p, uuid)
+            except (OSError, subprocess.SubprocessError, Unavailable):
+                continue
+            # No longer listed until the next start; the pipe directory is cleaned then.
+            (folder(home, p, uuid) / "uuid").unlink(missing_ok=True)
+            idle.pop(uuid, None)
+
+
+def roles(base, pids):
+    """Which GPU processes use this host's MPS. Servers and clients both carry a pipe directory under
+    `base`; the server is the MPS binary itself (comm is cut to 15 bytes). Servers are scheduler
+    overhead; clients are jobs and stay accounted to their runs."""
+    prefix = PIPE_ENV + os.fsencode(str(base)) + b"/"
+    found = {}
+    for pid in pids:
+        try:
+            if any(var.startswith(prefix) for var in Path("/proc/%d/environ" % pid).read_bytes().split(b"\0")):
+                comm = Path("/proc/%d/comm" % pid).read_text().strip()
+                found[pid] = "server" if comm == SERVER[:15] else "client"
+        except OSError:
+            continue
+    return found
