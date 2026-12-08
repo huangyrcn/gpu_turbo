@@ -152,6 +152,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             retry_caps[jid] = min(job["res"]["vram_mib"], cap)
             waiting[jid] = dict(job, res=dict(job["res"], vram_mib=retry_caps[jid]))
     free_cpus, free_mem = snapshot["cpu"]["free"], snapshot["mem"]["free_mib"]
+    limit_free = snapshot["mem"].get("limit_free_mib")
+    limit_mib = snapshot["mem"].get("limit_mib")
     ncores = snapshot["cpu"]["ncores"]
     shares = _shares(jobs, cards.values(), ncores)
     queue = {jid: dict(starving=False, skipped_since=j["skipped_since"], blocked_reason=None)
@@ -227,6 +229,14 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             reason = "host lacks required tags"
         elif (not soft or protecting_cpu) and cpus is not None and cpus > free_cpus:
             reason = "need {:.1f} CPUs; {:.1f} free".format(cpus, free_cpus)
+        elif limit_free is not None and (limit_free <= 0 or res["mem_mib"] > limit_free):
+            used_mib = limit_mib - limit_free
+            if limit_free <= 0:
+                reason = "RAM soft limit {:.1f}G reached (jobs using {:.1f}G)".format(
+                    limit_mib / 1024, used_mib / 1024)
+            else:
+                reason = "need {:.1f} MiB RAM; {:.1f} free under {:.1f}G soft limit (jobs using {:.1f}G)".format(
+                    res["mem_mib"], limit_free, limit_mib / 1024, used_mib / 1024)
         elif res["mem_mib"] > free_mem:
             reason = "need {:.1f} MiB RAM; {:.1f} free".format(res["mem_mib"], free_mem)
         else:
@@ -244,6 +254,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
                 protecting_cpu = True
                 free_cpus = max(0, free_cpus - cpus)
                 free_mem = max(0, free_mem - res["mem_mib"])
+                if limit_free is not None:
+                    limit_free = max(0, limit_free - res["mem_mib"])
             continue
 
         del queue[jid]
@@ -254,6 +266,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
         reserve(job, picks[:minimum], need)
         free_cpus -= cpus
         free_mem -= res["mem_mib"]
+        if limit_free is not None:
+            limit_free -= res["mem_mib"]
         if not minimum:
             shares[project] = shares.get(project, 0) + cpus / ncores
         last[project] = now

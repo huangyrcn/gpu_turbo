@@ -249,6 +249,24 @@ class KernelTests(unittest.TestCase):
         self.assertIn("CPUs", result["queue"]["b"]["blocked_reason"])
         self.assertIn("RAM", result["queue"]["c"]["blocked_reason"])
 
+    def test_memory_soft_limit(self):
+        live = job("live", gpus=(0, 0), cpus=0, mem_mib=3000, state="running", observed_rss_mib=1000)
+        cpu, mem = dict(ncores=8, busy_ema=0), dict(total_mib=16000, available_mib=10000)
+        self.assertNotIn("limit_mib", account_host(cpu, mem, [live], POLICY)["mem"])
+        snap = account_host(cpu, mem, [live], dict(POLICY, mem_reserve_mib=1000, mem_limit_mib=6000))
+        self.assertEqual({k: snap["mem"][k] for k in ("free_mib", "managed_mib", "limit_mib", "limit_free_mib")},
+                         dict(free_mib=3000, managed_mib=3000, limit_mib=6000, limit_free_mib=3000))
+        jobs = [live, job("a", gpus=(0, 0), cpus=0, mem_mib=2000), job("b", gpus=(0, 0), cpus=0, mem_mib=2000)]
+        result = schedule(dict(jobs=jobs, profiles={}, last_grant_at={}), dict(snap, gpus=[]), POLICY, 0)
+        self.assertEqual([g["job"] for g in result["grants"]], ["a"])
+        self.assertIn("free under 5.9G soft limit", result["queue"]["b"]["blocked_reason"])
+        big = job("live", gpus=(0, 0), cpus=0, mem_mib=6000, state="running", observed_rss_mib=1000)
+        snap = account_host(cpu, mem, [big], dict(POLICY, mem_limit_mib=6000))
+        jobs = [big, job("c", gpus=(0, 0), cpus=0, mem_mib=1)]
+        result = schedule(dict(jobs=jobs, profiles={}, last_grant_at={}), dict(snap, gpus=[]), POLICY, 0)
+        self.assertFalse(result["grants"])
+        self.assertIn("RAM soft limit 5.9G reached", result["queue"]["c"]["blocked_reason"])
+
     def test_a11_card_counts(self):
         sim = Simulator([24576] * 2)
         sim.submit(job("flex", gpus=(1, 4)))

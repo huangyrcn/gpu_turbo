@@ -90,5 +90,13 @@ def account_host(cpu, mem, jobs, policy):
     active = [job for job in jobs if job["state"] in ACTIVE]
     cpu_debt = sum(max(0, j.get("granted_cpus", j["res"]["cpus"]) - j.get("observed_cpus", 0)) for j in active)
     mem_debt = sum(max(0, j["res"]["mem_mib"] - j.get("observed_rss_mib", 0)) for j in active)
+    managed_mem = sum(max(j["res"]["mem_mib"], j.get("observed_rss_mib", 0)) for j in active)
+    host_free = mem["available_mib"] - policy["mem_reserve_mib"] - mem_debt
+    limit = policy.get("mem_limit_mib")
+    free_mib = host_free if limit is None else min(host_free, limit - managed_mem)
+    mem_out = dict(mem, free_mib=free_mib, managed_mib=managed_mem)
+    if limit is not None:
+        mem_out["limit_mib"] = limit
+        mem_out["limit_free_mib"] = limit - managed_mem
     return dict(cpu=dict(cpu, free=cpu["ncores"] - policy["cpu_reserve"] - cpu["busy_ema"] - cpu_debt),
-                mem=dict(mem, free_mib=mem["available_mib"] - policy["mem_reserve_mib"] - mem_debt))
+                mem=mem_out)
