@@ -8,7 +8,7 @@ import time
 import uuid
 
 from . import mps
-from .common import atomic, policy, read_json
+from .common import atomic, detect_backend, policy, read_json
 
 LIVE_STATES = ("held", "queued", "starting", "running", "granted", "orphaned", "migrating")
 LIVE = str(LIVE_STATES)
@@ -166,12 +166,23 @@ def event(db, host, kind, job, data, now):
 def launch_spec(home, j, r, p, allocation):
     variant = j["variants"][j["host"]]
     env = dict(variant.get("env", {}))
-    # Single-card shared jobs use the card's MPS on hosts that enable it; see node/mps.py.
-    use_mps = (p["mps"] and j["res"].get("mps", True) and len(allocation) == 1
-               and not j["res"]["exclusive"])
     gpus = ",".join(str(l["gpu_index"]) for l in allocation)
-    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpus, NVIDIA_VISIBLE_DEVICES=gpus,
-               TMUX_TMPDIR=str(home / "runs" / r["run_id"]))
+    if allocation:
+        is_npu = any(str(l.get("gpu_uuid", "")).startswith("NPU-") for l in allocation) or (
+            p.get("accelerator") == "npu"
+            and not any(str(l.get("gpu_uuid", "")).startswith("GPU-") for l in allocation)
+        )
+    else:
+        accel = p.get("accelerator")
+        is_npu = accel == "npu" or (accel in (None, "auto") and detect_backend(p)[0] == "npu")
+    # Single-card shared jobs use the card's CUDA MPS on NVIDIA hosts that enable it; see node/mps.py.
+    use_mps = (not is_npu and p["mps"] and j["res"].get("mps", True) and len(allocation) == 1
+               and not j["res"]["exclusive"])
+    if is_npu:
+        env.update(ASCEND_RT_VISIBLE_DEVICES=gpus, TMUX_TMPDIR=str(home / "runs" / r["run_id"]))
+    else:
+        env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpus, NVIDIA_VISIBLE_DEVICES=gpus,
+                   TMUX_TMPDIR=str(home / "runs" / r["run_id"]))
     cpus = j.get("granted_cpus", j["res"]["cpus"])
     values = dict(JOB=j["id"], RUN=r["run_id"], NONCE=r["nonce"], GROUP=j["group"], ARRAY_INDEX=j["array_index"],
                   ATTEMPT=r["n"], HOST=p["host"], GPUS=gpus, NUM_GPUS=len(allocation),

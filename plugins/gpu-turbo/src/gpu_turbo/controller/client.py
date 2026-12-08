@@ -399,12 +399,21 @@ class Client:
         return dict(uninstalled=True)
 
     def doctor(self, h):
+        p = self.policy(h)
         checks = self.transport.remote(h, "doctor")
         checks["policy_hash"] = bool(checks["daemon"] and self.read(h, "hello")["policy_hash"] ==
-                                     policy_hash(self.policy(h)))
-        checks["ok"] = all(checks[k] for k in ("ssh", "flock", "daemon", "nvidia_smi", "crontab", "policy_hash"))
+                                     policy_hash(p))
+        accel = p.get("accelerator", "auto")
+        if accel == "npu":
+            smi_ok = bool(checks.get("npu_smi"))
+        elif accel == "nvidia":
+            smi_ok = bool(checks.get("nvidia_smi"))
+        else:
+            smi_ok = bool(checks.get("nvidia_smi") or checks.get("npu_smi"))
+        checks["ok"] = all(checks[k] for k in ("ssh", "flock", "daemon", "crontab", "policy_hash")) and smi_ok
         checks["ok"] &= checks["python"] >= [3, 8] and checks["version"] == VERSION
-        if self.policy(h).get("mps"):
+        is_npu = (accel == "npu") or (accel == "auto" and bool(checks.get("npu_smi")) and not bool(checks.get("nvidia_smi")))
+        if p.get("mps") and not is_npu:
             checks["ok"] &= checks.get("mps_control", False)
         self.build_warning(h, checks, checks)
         return checks

@@ -43,6 +43,8 @@ def grant(db, home, status, now):
             cards[lease["gpu_uuid"]]["leases"].append(dict(lease, run=j["run"], name=j["name"],
                                                          session=j["session"], util=None))
         data = dict(run=j["run"], gpus=j["gpus"], reserved_mib=[l["reserved_mib"] for l in g["leases"]])
+        if any(str(l.get("gpu_uuid", "")).startswith("NPU-") for l in g["leases"]):
+            data["accelerator"] = "npu"
         if state == "granted":
             data["claim_by"] = now + j["claim_ttl_s"]
         store.event(db, p["host"], "job.granted", j, data, now)
@@ -310,7 +312,7 @@ def tick(db, home):
     runs = db.execute("SELECT run_id,nonce FROM runs WHERE ended_at IS NULL").fetchall()
     excluded = probe.service_pids(home, runs)
     previous = store.meta(db, "raw", {})
-    raw = probe.measure(p, previous, runs, excluded, mps.root(home, p))
+    raw = probe.measure(p, previous, runs, excluded, None if p.get("accelerator") == "npu" else mps.root(home, p))
     expired = []
     observed = {r["run_id"]: observe_run(home, r, excluded) for r in runs}
     now = time.time()
@@ -435,7 +437,9 @@ def serve(home, lock, generation_start):
             dispatch(db, home, status)
             in_use = {json.loads(row[0]).get("mps") for row in db.execute(
                 "SELECT launch FROM runs WHERE ended_at IS NULL")}
-            mps.reap(home, status["policy"], in_use, idle_mps, time.time())
+            if status["policy"].get("accelerator") != "npu" and not any(
+                    str(c.get("uuid", "")).startswith("NPU-") for c in status["gpus"]):
+                mps.reap(home, status["policy"], in_use, idle_mps, time.time())
             with store.transaction(db, True):
                 requested = store.meta(db, "shutdown")
                 if requested is not None:

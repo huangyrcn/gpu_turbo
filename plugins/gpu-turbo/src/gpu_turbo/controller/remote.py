@@ -16,6 +16,7 @@ import shutil
 import tempfile
 
 HOME = Path.home()
+PROC = Path("/proc")
 STATE = HOME / ".local/state/gpu-turbo"
 CODE = HOME / ".local/share/gpu-turbo/gpu_turbo.pyz"
 ENSURE = '/usr/bin/env python3 "$HOME/.local/share/gpu-turbo/gpu_turbo.pyz" node ensure'
@@ -80,34 +81,83 @@ def cron(mode):
     return mode == "on"
 
 
-def raw():
+def _select_smi(accelerator="auto"):
+    mode = accelerator if accelerator in ("nvidia", "npu") else os.environ.get("GPU_TURBO_ACCELERATOR", "auto")
+    nvidia_env = os.environ.get("GPU_TURBO_NVIDIA_SMI")
+    npu_env = os.environ.get("GPU_TURBO_NPU_SMI")
+    nvidia_smi = nvidia_env or "nvidia-smi"
+    npu_smi = npu_env or "npu-smi"
+    if mode == "nvidia":
+        return "nvidia", nvidia_smi
+    if mode == "npu":
+        return "npu", npu_smi
+    if nvidia_env:
+        return "nvidia", nvidia_smi
+    if npu_env:
+        return "npu", npu_smi
+    if shutil.which(nvidia_smi):
+        return "nvidia", nvidia_smi
+    if shutil.which(npu_smi):
+        return "npu", npu_smi
+    return "nvidia", nvidia_smi
+
+
+def raw(accelerator="auto"):
+    backend, smi = _select_smi(accelerator)
+
     def query(*args):
         try:
-            return subprocess.run(["nvidia-smi", *args], capture_output=True, timeout=10,
+            return subprocess.run([smi, *args], capture_output=True, timeout=10,
                                   check=True).stdout.decode(errors="replace")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
             return None
 
+    proc = PROC
+    start = (proc / "stat").read_text().splitlines()[0]
+    users = {}
+
+    def record_user(pid):
+        try:
+            uid = (proc / pid).stat().st_uid
+            users[pid] = dict(user=pwd.getpwuid(uid).pw_name)
+        except KeyError:
+            users[pid] = dict(user=str(uid))
+        except FileNotFoundError:
+            pass
+
+    if backend == "npu":
+        info_m = query("info", "-m")
+        info1 = query("info")
+        info2 = query("info")
+        for text in (info1 or "", info2 or ""):
+            in_proc = False
+            pid_col = 1
+            for line in text.splitlines():
+                s = line.strip()
+                if not (len(s) >= 2 and s[0] == "|" and s[-1] == "|"):
+                    continue
+                cells = [c.strip() for c in s[1:-1].split("|")]
+                low = [c.lower() for c in cells]
+                if any("process id" in c for c in low):
+                    in_proc = True
+                    pid_col = next(i for i, c in enumerate(low) if "process id" in c)
+                    continue
+                if in_proc and len(cells) > pid_col and cells[pid_col].isdecimal():
+                    record_user(cells[pid_col])
+        return dict(accelerator="npu", npu=[info_m, info1, info2], gpu=[None, None, None, None], users=users,
+                    mem=(proc / "meminfo").read_text(), start=start,
+                    end=(proc / "stat").read_text().splitlines()[0], ncores=os.cpu_count())
+
     fmt = "--format=csv,noheader,nounits"
     apps = "--query-compute-apps=gpu_uuid,pid,used_memory"
-    proc = Path("/proc")
-    start = (proc / "stat").read_text().splitlines()[0]
     a = query(apps, fmt)
     b = query("--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu", fmt)
     c = query(apps, fmt)
     d = query("pmon", "-c", "1", "-s", "u")
-    users = {}
     for line in ((a or "") + "\n" + (c or "")).splitlines():
         fields = line.split(",")
         if len(fields) == 3 and fields[1].strip().isdecimal():
-            pid = fields[1].strip()
-            try:
-                uid = (proc / pid).stat().st_uid
-                users[pid] = dict(user=pwd.getpwuid(uid).pw_name)
-            except KeyError:
-                users[pid] = dict(user=str(uid))
-            except FileNotFoundError:
-                continue
+            record_user(fields[1].strip())
     return dict(gpu=[a, b, c, d], users=users, mem=(proc / "meminfo").read_text(), start=start,
                 end=(proc / "stat").read_text().splitlines()[0], ncores=os.cpu_count())
 
@@ -157,12 +207,18 @@ def doctor():
                 os.close(other)
         finally:
             os.close(fd)
+    nvidia_smi = os.environ.get("GPU_TURBO_NVIDIA_SMI", "nvidia-smi")
+    npu_smi = os.environ.get("GPU_TURBO_NPU_SMI", "npu-smi")
     try:
-        smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=10).returncode == 0
+        smi = subprocess.run([nvidia_smi, "-L"], capture_output=True, timeout=10).returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
         smi = False
+    try:
+        npu = subprocess.run([npu_smi, "info", "-m"], capture_output=True, timeout=10).returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        npu = False
     return dict(ssh=True, python=list(sys.version_info[:3]), flock=working, daemon=alive,
-                nvidia_smi=smi, crontab=bool(shutil.which("crontab")) and cron("check"),
+                nvidia_smi=smi, npu_smi=npu, crontab=bool(shutil.which("crontab")) and cron("check"),
                 mps_control=bool(mps_control() and mps_control("nvidia-cuda-mps-server")), **installed())
 
 
@@ -171,7 +227,7 @@ def main():
     if op == "meta":
         return dict(home=str(HOME), **installed())
     if op == "probe":
-        return raw()
+        return raw(*sys.argv[2:])
     if op == "upload":
         return upload(*sys.argv[2:])
     if op == "cron":

@@ -9,7 +9,7 @@ from gpu_turbo import kernel
 from gpu_turbo.kernel.accounting import ACTIVE
 from gpu_turbo.kernel.schedule import requested_cpus
 from . import mps, store
-from .common import VERSION, locked, read_json
+from .common import VERSION, detect_backend, locked, read_json
 
 PROC = Path("/proc")
 APPS = "--query-compute-apps=gpu_uuid,pid,used_memory"
@@ -67,7 +67,7 @@ def processes(nonces, gpu_pids, excluded):
 
 
 def measure(p, previous, runs, excluded, mps_root=None):
-    smi = os.environ.get("GPU_TURBO_NVIDIA_SMI", "nvidia-smi")
+    backend, smi = detect_backend(p)
     failures = []
 
     def query(*args):
@@ -78,25 +78,40 @@ def measure(p, previous, runs, excluded, mps_root=None):
             failures.append(str(exc))
             return None
 
-    first = query(APPS, FORMAT)
-    gpu = query(GPU, FORMAT)
-    second = query(APPS, FORMAT)
-    pmon = query("pmon", "-c", "1", "-s", "u")
-    cards = kernel.parse_gpus(first, gpu, second, pmon, previous.get("cards", []))
-    role = mps.roles(mps_root, {a["pid"] for c in cards for a in c["apps"]}) if mps_root else {}
-    for c in cards:
-        # This host's MPS servers are scheduler overhead (~30 MiB each), not another user's process.
-        own = [a for a in c["apps"] if role.get(a["pid"]) == "server"]
-        c["mps"] = bool(own)
-        if own:
-            c["apps"] = [a for a in c["apps"] if role.get(a["pid"]) != "server"]
-            if c["used_mib"] is not None:
-                c["used_mib"] = max(0, c["used_mib"] - sum(a["used_mib"] or 0 for a in own))
-        for a in c["apps"]:
-            if role.get(a["pid"]) == "client" and a["util"] is None:
-                # pmon credits MPS work to the server; the card's utilization bounds each client.
-                a["util"] = c["util"]
-    failures.extend("unhealthy GPU %s" % c["index"] for c in cards if not c["healthy"])
+    if backend == "npu":
+        info_m = query("info", "-m")
+        info1 = query("info")
+        info2 = query("info")
+        cards = kernel.parse_npus(info_m, info1, info2, previous.get("cards", []))
+        for c in cards:
+            c["mps"] = False
+        failures.extend("unhealthy NPU %s" % c["index"] for c in cards if not c["healthy"])
+        empty = (info_m is not None and info1 is not None and info2 is not None
+                 and kernel.probe.npu_empty(info_m, info1, info2))
+        if info_m is not None and info1 is not None and info2 is not None and not cards and not empty:
+            failures.append("invalid npu-smi output")
+        no_gpus = empty and not cards and not failures
+    else:
+        first = query(APPS, FORMAT)
+        gpu = query(GPU, FORMAT)
+        second = query(APPS, FORMAT)
+        pmon = query("pmon", "-c", "1", "-s", "u")
+        cards = kernel.parse_gpus(first, gpu, second, pmon, previous.get("cards", []))
+        role = mps.roles(mps_root, {a["pid"] for c in cards for a in c["apps"]}) if mps_root else {}
+        for c in cards:
+            # This host's MPS servers are scheduler overhead (~30 MiB each), not another user's process.
+            own = [a for a in c["apps"] if role.get(a["pid"]) == "server"]
+            c["mps"] = bool(own)
+            if own:
+                c["apps"] = [a for a in c["apps"] if role.get(a["pid"]) != "server"]
+                if c["used_mib"] is not None:
+                    c["used_mib"] = max(0, c["used_mib"] - sum(a["used_mib"] or 0 for a in own))
+            for a in c["apps"]:
+                if role.get(a["pid"]) == "client" and a["util"] is None:
+                    # pmon credits MPS work to the server; the card's utilization bounds each client.
+                    a["util"] = c["util"]
+        failures.extend("unhealthy GPU %s" % c["index"] for c in cards if not c["healthy"])
+        no_gpus = gpu is not None and not gpu.strip() and not cards
     mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
     with (PROC / "stat").open() as counters:
         stat = kernel.parse_stat(counters.readline(), os.cpu_count())
@@ -116,7 +131,7 @@ def measure(p, previous, runs, excluded, mps_root=None):
         if old.get("start") == proc["start"] and old.get("nonce") == proc["nonce"]:
             u["observed_cpus"] += (proc["ticks"] - old["ticks"]) / os.sysconf("SC_CLK_TCK") / (now - previous["clock"])
     return dict(ts=time.time(), clock=now, stat=stat, cpu=cpu, mem=mem, cards=cards, procs=procs,
-                usage=usage, failures=failures, no_gpus=gpu is not None and not gpu.strip() and not cards)
+                usage=usage, failures=failures, no_gpus=no_gpus)
 
 
 def snapshot(db, home, p, raw):

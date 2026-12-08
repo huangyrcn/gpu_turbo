@@ -41,9 +41,9 @@ HOSTS = {
 
 SSH_OPTS_WITH_ARG = set("BbcDEeFIiJLlmOoPpQRSWw")
 GPU_SIGNAL = re.compile(
-    r"CUDA_VISIBLE_DEVICES=|nvidia-smi|\btorchrun\b|\baccelerate\s+launch\b|\bdeepspeed\b|\bvllm\s+serve\b|"
-    r"vllm\.entrypoints|sglang\.launch_server|\blmdeploy\s+serve\b|\bllamafactory-cli\b|\blm_eval\b|"
-    r"\bpython3?\s+(?:-u\s+)?(?:-m\s+)?\S*(?:train|finetune|sft)\S*")
+    r"CUDA_VISIBLE_DEVICES=|ASCEND_RT_VISIBLE_DEVICES=|nvidia-smi|npu-smi|\btorchrun\b|\baccelerate\s+launch\b|"
+    r"\bdeepspeed\b|\bvllm\s+serve\b|vllm\.entrypoints|sglang\.launch_server|\blmdeploy\s+serve\b|"
+    r"\bllamafactory-cli\b|\blm_eval\b|\bpython3?\s+(?:-u\s+)?(?:-m\s+)?\S*(?:train|finetune|sft)\S*")
 USES_GTB = re.compile(r"(?:^|[\s;&|(/'\"])(?:gtb|gpu-turbo)(?=$|[\s;&|)'\"])")
 
 

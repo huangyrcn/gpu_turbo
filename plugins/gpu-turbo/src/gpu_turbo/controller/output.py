@@ -65,7 +65,8 @@ def events_text(events):
             line += field("operation", d["op"])
         line += field("host", e.get("host"))
         if is_grant:
-            line += field("gpus", len(gpus)) + field("CUDA_VISIBLE_DEVICES", joined(gpus))
+            visible = "ASCEND_RT_VISIBLE_DEVICES" if d.get("accelerator") == "npu" else "CUDA_VISIBLE_DEVICES"
+            line += field("gpus", len(gpus)) + field(visible, joined(gpus))
             line += field("vram", joined(reserved, lambda v: "%dMiB" % v))
         else:
             line += field("gpu", joined(gpus))
@@ -206,6 +207,8 @@ def waited(items):
         if leases:
             data.update(gpus=[l["gpu_index"] for l in leases], reserved_mib=[l["reserved_mib"] for l in leases],
                         peak_mib=[l["peak_mib"] for l in leases])
+            if any(str(l.get("gpu_uuid", "")).startswith("NPU-") for l in leases):
+                data["accelerator"] = "npu"
         events.append(dict(job=j["id"], host=j.get("host"), kind=kind, data=data, was=j.get("was")))
     return events_text(events)
 

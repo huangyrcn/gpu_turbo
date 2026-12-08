@@ -43,8 +43,9 @@ def update_lease(lease, observed_mib, started_at, now, policy, profiles):
     return new
 
 
-_OOM = re.compile(rb"\b(?:CUDA(?: error:)? (?:out[ -]of[ -]memory|OOM)|torch\.(?:cuda\.)?OutOfMemoryError|"
-                  rb"cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY|CUBLAS_STATUS_ALLOC_FAILED)\b", re.I)
+_OOM = re.compile(rb"\b(?:(?:CUDA|NPU)(?: error:)? (?:out[ -]of[ -]memory|OOM)|torch\.(?:(?:cuda|npu)\.)?OutOfMemoryError|"
+                  rb"cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY|CUBLAS_STATUS_ALLOC_FAILED|"
+                  rb"ACL_ERROR_RT_MEMORY_ALLOCATION)\b", re.I)
 
 
 def exit_state(exit_code, log_tail):

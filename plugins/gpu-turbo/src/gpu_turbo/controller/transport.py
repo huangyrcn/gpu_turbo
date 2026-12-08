@@ -135,8 +135,12 @@ class Transport:
 
 
 def probe(transport, host, effective):
-    raw = transport.remote(host, "probe")
-    cards = kernel.parse_gpus(*raw["gpu"])
+    args = [effective["accelerator"]] if "accelerator" in effective else []
+    raw = transport.remote(host, "probe", *args)
+    if raw.get("accelerator") == "npu" or "npu" in raw:
+        cards = kernel.parse_npus(*raw["npu"])
+    else:
+        cards = kernel.parse_gpus(*raw["gpu"])
     before, after = [kernel.parse_stat(raw[k], raw["ncores"]) for k in ("start", "end")]
     cpu = kernel.cpu_sample(before, after, 0, 1)
     result = kernel.account_host(cpu, kernel.parse_meminfo(raw["mem"]), [], effective)

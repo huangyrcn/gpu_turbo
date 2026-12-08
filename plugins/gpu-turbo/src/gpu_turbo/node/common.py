@@ -21,14 +21,45 @@ DEFAULTS = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_
                 mps=True, mps_idle_stop_s=600, mps_mem_limit=False, mps_dir=None)
 
 
+def detect_backend(p=None):
+    mode = (p or {}).get("accelerator")
+    if not mode or mode == "auto":
+        mode = os.environ.get("GPU_TURBO_ACCELERATOR", "auto")
+    nvidia_env = os.environ.get("GPU_TURBO_NVIDIA_SMI")
+    npu_env = os.environ.get("GPU_TURBO_NPU_SMI")
+    nvidia_smi = nvidia_env or "nvidia-smi"
+    npu_smi = npu_env or "npu-smi"
+    if mode == "nvidia":
+        return "nvidia", nvidia_smi
+    if mode == "npu":
+        return "npu", npu_smi
+    if nvidia_env:
+        return "nvidia", nvidia_smi
+    if npu_env:
+        return "npu", npu_smi
+    if shutil.which(nvidia_smi):
+        return "nvidia", nvidia_smi
+    if shutil.which(npu_smi):
+        return "npu", npu_smi
+    return "nvidia", nvidia_smi
+
+
 def home_dir():
     if "GPU_TURBO_HOME" in os.environ:
-        if not os.environ.get("GPU_TURBO_NVIDIA_SMI"):
-            raise ValueError("GPU_TURBO_HOME requires GPU_TURBO_NVIDIA_SMI")
-        fake = shutil.which(os.environ["GPU_TURBO_NVIDIA_SMI"])
-        driver = shutil.which("nvidia-smi", path=os.defpath)
-        if fake and driver and os.path.samefile(fake, driver):
-            raise ValueError("GPU_TURBO_HOME requires a fake nvidia-smi")
+        nvidia_env = os.environ.get("GPU_TURBO_NVIDIA_SMI")
+        npu_env = os.environ.get("GPU_TURBO_NPU_SMI")
+        if not nvidia_env and not npu_env:
+            raise ValueError("GPU_TURBO_HOME requires GPU_TURBO_NVIDIA_SMI or GPU_TURBO_NPU_SMI")
+        if nvidia_env:
+            fake = shutil.which(nvidia_env)
+            driver = shutil.which("nvidia-smi", path=os.defpath)
+            if fake and driver and os.path.samefile(fake, driver):
+                raise ValueError("GPU_TURBO_HOME requires a fake nvidia-smi")
+        if npu_env:
+            fake = shutil.which(npu_env)
+            driver = shutil.which("npu-smi", path=os.defpath)
+            if fake and driver and os.path.samefile(fake, driver):
+                raise ValueError("GPU_TURBO_HOME requires a fake npu-smi")
         return Path(os.environ["GPU_TURBO_HOME"]).resolve()
     return Path.home() / ".local/state/gpu-turbo"
 
@@ -67,6 +98,8 @@ def policy(home, overrides):
                      or k == "mps_dir" and v is None)
         elif k == "host":
             valid = isinstance(v, str) and bool(v)
+        elif k == "accelerator":
+            valid = v in ("auto", "nvidia", "npu")
         elif k in ("elastic", "squeeze_foreign", "mps", "mps_mem_limit"):
             valid = type(v) is bool
         elif k in result:
@@ -141,4 +174,5 @@ def node_command(*args):
 def service_env():
     return {k: v for k, v in os.environ.items()
             if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI",
-                                                         "GPU_TURBO_MPS_CONTROL")}
+                                                       "GPU_TURBO_NPU_SMI", "GPU_TURBO_ACCELERATOR",
+                                                       "GPU_TURBO_MPS_CONTROL")}

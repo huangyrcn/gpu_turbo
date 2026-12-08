@@ -82,6 +82,8 @@ def alive(home, p, uuid):
 
 def start(home, p, uuid):
     """Make sure the card's control daemon is running; raise Unavailable if it cannot be."""
+    if str(uuid).startswith("NPU-") or p.get("accelerator") == "npu":
+        raise Unavailable("CUDA MPS is not supported on NPU")
     if alive(home, p, uuid):
         return False
     d = folder(home, p, uuid)
@@ -129,7 +131,11 @@ def started(home, p):
 
 def reap(home, p, in_use, idle, now):
     """Stop control daemons that served no run for mps_idle_stop_s. `idle` maps UUID -> idle since."""
+    if p.get("accelerator") == "npu":
+        return
     for uuid in started(home, p):
+        if str(uuid).startswith("NPU-"):
+            continue
         if uuid in in_use:
             idle.pop(uuid, None)
             continue
