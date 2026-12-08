@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 
+from . import mps
 from .common import atomic, policy, read_json
 
 LIVE_STATES = ("held", "queued", "starting", "running", "granted", "orphaned", "migrating")
@@ -165,6 +166,9 @@ def event(db, host, kind, job, data, now):
 def launch_spec(home, j, r, p, allocation):
     variant = j["variants"][j["host"]]
     env = dict(variant.get("env", {}))
+    # Single-card shared jobs use the card's MPS on hosts that enable it; see node/mps.py.
+    use_mps = (p["mps"] and j["res"].get("mps", True) and len(allocation) == 1
+               and not j["res"]["exclusive"])
     gpus = ",".join(str(l["gpu_index"]) for l in allocation)
     env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpus, NVIDIA_VISIBLE_DEVICES=gpus,
                TMUX_TMPDIR=str(home / "runs" / r["run_id"]))
@@ -174,12 +178,19 @@ def launch_spec(home, j, r, p, allocation):
                   GPU_UUIDS=",".join(l["gpu_uuid"] for l in allocation),
                   VRAM_MIB=",".join(str(l["reserved_mib"]) for l in allocation),
                   VRAM_FRACTION=",".join(str(l["reserved_mib"] / l["total_mib"]) for l in allocation),
-                  CPUS=cpus, MEM_MIB=j["res"]["mem_mib"], SCRATCH=p["scratch"])
+                  CPUS=cpus, MEM_MIB=j["res"]["mem_mib"], SCRATCH=p["scratch"], MPS=int(use_mps))
     env.update({"GPU_TURBO_" + k: "" if v is None else str(v) for k, v in values.items()})
+    if use_mps:
+        # The hard VRAM cap follows an explicit --vram only: an undeclared job's estimate may be too small.
+        limit = p["mps_mem_limit"] and j["res"]["vram_mib"] is not None
+        env.update(mps.client_env(home, p, allocation[0], limit))
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env.setdefault(k, str(cpus))
-    return dict(env=env, cwd=variant["cwd"], setup=variant.get("setup", ""), command=r["command"],
+    spec = dict(env=env, cwd=variant["cwd"], setup=variant.get("setup", ""), command=r["command"],
                 term_grace_s=p["term_grace_s"], log=r["log"])
+    if use_mps:
+        spec["mps"] = allocation[0]["gpu_uuid"]
+    return spec
 
 
 def new_run(db, home, job, rid, command, p, now):

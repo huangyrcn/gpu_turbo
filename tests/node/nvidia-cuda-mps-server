@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Fake MPS server for the node tests (it plays the control daemon too). fake_mps.py -d finds it on
+PATH like the real control daemon does; it takes the real server's process name so the node can tell
+it from MPS clients, and serves until `quit` or the test finishes."""
+import ctypes
+import os
+from pathlib import Path
+import time
+
+ctypes.CDLL(None).prctl(15, b"nvidia-cuda-mps-server", 0, 0, 0)  # PR_SET_NAME; comm keeps 15 bytes
+home = Path(os.environ["GPU_TURBO_HOME"])
+pipe = Path(os.environ["CUDA_MPS_PIPE_DIRECTORY"])
+(pipe / "control.pid").write_text(str(os.getpid()))
+while not (pipe / "quit").exists() and not (home / "finish").exists():
+    time.sleep(0.05)
+(pipe / "control.pid").unlink(missing_ok=True)
+(pipe / "quit").unlink(missing_ok=True)

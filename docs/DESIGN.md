@@ -17,7 +17,7 @@
 | P4 | 不知道谁在用哪张卡、用了多少 | 没有账本 | 每卡租户表 + 租约账本（记卡） |
 | P5 | 共享机器上有别人的进程 | 不受控 | 只观测、绝不触碰；按驱动实报的可用显存加余量挤卡 |
 
-非目标（v1 不做）：抢占或驱逐正在跑的任务；显存硬隔离；代码快照；多 unix 账号之间的协调（每台机器只有一个账号用 gpu-turbo，其他账号一律视为外部）；Web UI；把 Mac 当计算节点；接管（adopt）非 gtb 起的进程。
+非目标（v1 不做）：抢占或驱逐正在跑的任务；显存硬隔离（例外：开启 MPS 的主机上，声明了 `--vram` 的单卡任务由 MPS 按预留封顶，见 §8.5）；代码快照；多 unix 账号之间的协调（每台机器只有一个账号用 gpu-turbo，其他账号一律视为外部）；Web UI；把 Mac 当计算节点；接管（adopt）非 gtb 起的进程。
 
 ## 2. 利用率驱动（P2，一等目标）
 
@@ -94,6 +94,7 @@
     "vram_mib": null,                // null = 未声明（画像 → 否则整卡后瘦身）
     "exclusive": false,              // 整张干净卡，之后也不许别人进
     "light": false,                  // 计算轻（常驻服务），优先合卡
+    "mps": true,                     // false = 不走主机的每卡 MPS（§8.5）；只在开启 MPS 的主机上有作用
     "cpus": 8,
     "mem_mib": 32000
   },
@@ -149,6 +150,8 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 ### 6.2 归因
 
 compute-app 的 pid：environ 可读且含某个活跃 run 的 `GPU_TURBO_NONCE` → 归到该 run 的 lease；其余一律是**外部占用**（别的账号、同账号非 gtb 进程、旧 run 的残留）。外部占用按进程所属用户名展示，调度器对它只读。
+
+例外：本机 daemon 起的 MPS server（environ 里的 `CUDA_MPS_PIPE_DIRECTORY` 在 `mps_dir` 之下）是调度器自己的开销（每卡约 30 MiB），不算外部占用，也不从 `memory.used` 里算成未归因显存；这张卡在快照里带 `mps: true`。MPS 客户端（同样带这个 pipe 变量，但进程名不是 `nvidia-cuda-mps-server`）是任务进程，显存照常按 nonce 归因；`pmon` 把 MPS 的计算都记在 server 上、客户端一栏为 `-`，所以客户端的利用率取整卡利用率作为上限：卡闲时能判定空转，卡忙时不判定。
 
 ### 6.3 可用量与卡的分类
 
@@ -275,7 +278,10 @@ GPU_TURBO_VRAM_FRACTION           # 预留 / 卡容量，给 vLLM --gpu-memory-u
 GPU_TURBO_CPUS  GPU_TURBO_MEM_MIB  GPU_TURBO_SCRATCH
 TMUX_TMPDIR=<run 目录>            # 任务里起的 tmux server 用私有 socket，不与同账号其他人共用
 OMP_NUM_THREADS / MKL_NUM_THREADS / OPENBLAS_NUM_THREADS / NUMEXPR_NUM_THREADS   # 仅当 spec 未自带
+GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5）
 ```
+
+走 MPS 的 run 另有：`CUDA_VISIBLE_DEVICES=<GPU UUID>`（MPS server 只看得见自己那张卡，物理编号在客户端解析不到；`GPU_TURBO_GPUS` 仍是 nvidia-smi 编号）、`CUDA_MPS_PIPE_DIRECTORY`、`CUDA_MPS_LOG_DIRECTORY`，声明了 `--vram` 时还有 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<预留>M`。
 
 ### 8.3 rpc
 
@@ -313,6 +319,24 @@ OMP_NUM_THREADS / MKL_NUM_THREADS / OPENBLAS_NUM_THREADS / NUMEXPR_NUM_THREADS  
 
 恢复：任何 controller 的 pump 看到 A 上的 `migrating`，就用记录的 `j2` 和 `B` 执行第 2、3 步；B 不可达就保持 `migrating`。没有回滚路径。`info` / `wait` 遇到 `moved` 沿后继链跟到当前所在机器；展示时写作 `j2 (was j)`。
 
+### 8.5 每卡 MPS（主机策略 `mps`，默认关）
+
+gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运行的，小 kernel 的任务互相等。CUDA MPS 让同一张卡上的多个进程真正并发，还能给每个客户端设显存上限。开启后，宿主机 daemon 给每张需要的卡起一个属于本账号的 MPS control daemon，单卡任务都接进去。
+
+- **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
+- **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
+- **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
+- **显存上限**：`mps_mem_limit`（默认 true）且任务声明了 `--vram` → `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（照常按 §6.5 处理）。上限包含客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的显存、也就是 gtb 记账的口径一致；所以 `--vram` 要按实测峰值填，不能只算数据。上限在启动时定下，之后 lease 因“越界只升不降”变大也不会放宽。没声明 `--vram` 的任务不设上限（它的预留会瘦身，不能拿来封顶）。
+- **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
+- **观测**：`gtb status` 在开着 MPS 的卡和走 MPS 的 lease 后面标 `mps`；快照字段见附录 A.1。
+
+| 主机策略 | 默认 | 含义 |
+|---|---|---|
+| `mps` | false | 开启每卡 MPS |
+| `mps_idle_stop_s` | 600 | 卡上没有 MPS run 多久后停掉 control daemon |
+| `mps_mem_limit` | true | 有 `--vram` 时按预留设 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` |
+| `mps_dir` | `<状态目录>/mps` | pipe 与日志目录的根；Unix socket 路径限 ~107 字节，过长就改短 |
+
 ## 9. controller（Mac 端）
 
 ### 9.1 fleet 配置 `~/.config/gpu-turbo/fleet.json`
@@ -339,7 +363,7 @@ OMP_NUM_THREADS / MKL_NUM_THREADS / OPENBLAS_NUM_THREADS / NUMEXPR_NUM_THREADS  
 }
 ```
 
-`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。
+`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。
 
 ### 9.2 项目档案 `.gpu-turbo.json`（仓库根）
 
@@ -388,7 +412,7 @@ gtb hook --host claude|codex|agy <event>     各平台 hook 的统一入口（�
 gtb install [--agent claude|codex|agy|all]   在 ~/.local/bin 放 gtb 启动脚本，并打印各平台的安装命令
 ```
 
-资源选项：`-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G`、`--exclusive`、`--light`、`--cpus N`、`--mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N`、`--sync`。数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象：键是选项名（下划线形式，如 `vram`、`gpus`、`after`、`name`），值是命令行上的写法（字符串），命令放在 `command`。
+资源选项：`-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N`、`--mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N`、`--sync`。数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象：键是选项名（下划线形式，如 `vram`、`gpus`、`after`、`name`），值是命令行上的写法（字符串），命令放在 `command`。
 
 退出码：0 成功；2 用法错误；`run` 与单任务 `wait --for finished` 透传任务退出码；120 cancelled；121 lost；122 timeout；123 oom（重试耗尽）；124 wait 超时；125 传输错误或宿主机拒绝（投递结果未知时也是 125，并提示“已记入 outbox，不要重新提交”）；70 gtb 自身的未预料错误（只打一行 `gtb: internal error: …` 加日志路径与 `next: gtb fleet doctor`，不向 agent 打 traceback）；126 请求不可能被任何机器满足。
 
@@ -414,7 +438,7 @@ IDLE for project demo-proj: v100x4 GPU0,1,2,3 31.2G · 4090x2 GPU1 23.3G · 3090
 
 `{"id": 812, "ts": …, "host": "l40", "kind": "job.finished", "job": "j-…", "group": "g-…", "project": "…", "session": "…", "data": {…}}`
 
-宿主机产生：`job.queued / job.granted / job.started / job.finished / job.requeued / job.cancelled / job.idle / job.moved / lease.expiring / lease.expired / gpu.overcommit / host.probe_failed`。“空槽”不是宿主机事件，由 controller 从各机快照合成。
+宿主机产生：`job.queued / job.granted / job.started / job.finished / job.requeued / job.cancelled / job.idle / job.moved / lease.expiring / lease.expired / gpu.overcommit / host.probe_failed / mps.unavailable`。“空槽”不是宿主机事件，由 controller 从各机快照合成。`mps.unavailable` 只记录（任务已经改用普通方式启动），不唤醒 agent。
 
 ## 10. 多宿主包装
 
@@ -512,6 +536,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 - 任务用空环境 exec 子进程，同时 supervisor 又被杀：遗留进程认不出来，任务记 lost、lease 释放。它占的显存仍体现在 `memory.free` 里，不会导致超排。
 - 同一台机器上另一个 unix 账号也跑 gpu-turbo：互相视为外部，授予窗口不协调。
 - supervisor 被杀后 run 的退出码拿不到（记 lost）。
+- 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）。
 
 ## 附录 A：后端与包装层之间的契约
 
@@ -524,12 +549,12 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",
     "total_mib": 49140, "used_mib": 18177, "free_mib": 30335, "util": 77,
-    "healthy": true, "allowed": true, "class": "ext",
+    "healthy": true, "allowed": true, "class": "ext", "mps": false,
     "external_mib": 18177, "sched_free_mib": 27775, "drain_job": null,
     "external": [{"pid": 782350, "user": "qj", "used_mib": 536}],
     "leases": [{"job": "j-…", "run": "r-…", "project": "…", "session": "…", "name": "…",
                 "reserved_mib": 20000, "observed_mib": 17400, "peak_mib": 17650, "util": 96,
-                "exclusive": false, "elastic": false, "granted_at": 1796460000.0}]
+                "exclusive": false, "elastic": false, "mps": false, "granted_at": 1796460000.0}]
   }],
   "cpu": {"ncores": 128, "busy_ema": 27.3, "free": 96.0},
   "mem": {"total_mib": 386582, "available_mib": 137793, "free_mib": 120000},

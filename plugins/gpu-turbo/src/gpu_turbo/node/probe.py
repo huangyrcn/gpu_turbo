@@ -8,7 +8,7 @@ import time
 from gpu_turbo import kernel
 from gpu_turbo.kernel.accounting import ACTIVE
 from gpu_turbo.kernel.schedule import requested_cpus
-from . import store
+from . import mps, store
 from .common import VERSION, locked, read_json
 
 PROC = Path("/proc")
@@ -66,7 +66,7 @@ def processes(nonces, gpu_pids, excluded):
     return result
 
 
-def measure(p, previous, runs, excluded):
+def measure(p, previous, runs, excluded, mps_root=None):
     smi = os.environ.get("GPU_TURBO_NVIDIA_SMI", "nvidia-smi")
     failures = []
 
@@ -83,6 +83,19 @@ def measure(p, previous, runs, excluded):
     second = query(APPS, FORMAT)
     pmon = query("pmon", "-c", "1", "-s", "u")
     cards = kernel.parse_gpus(first, gpu, second, pmon, previous.get("cards", []))
+    role = mps.roles(mps_root, {a["pid"] for c in cards for a in c["apps"]}) if mps_root else {}
+    for c in cards:
+        # This host's MPS servers are scheduler overhead (~30 MiB each), not another user's process.
+        own = [a for a in c["apps"] if role.get(a["pid"]) == "server"]
+        c["mps"] = bool(own)
+        if own:
+            c["apps"] = [a for a in c["apps"] if role.get(a["pid"]) != "server"]
+            if c["used_mib"] is not None:
+                c["used_mib"] = max(0, c["used_mib"] - sum(a["used_mib"] or 0 for a in own))
+        for a in c["apps"]:
+            if role.get(a["pid"]) == "client" and a["util"] is None:
+                # pmon credits MPS work to the server; the card's utilization bounds each client.
+                a["util"] = c["util"]
     failures.extend("unhealthy GPU %s" % c["index"] for c in cards if not c["healthy"])
     mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
     with (PROC / "stat").open() as counters:
@@ -108,8 +121,9 @@ def measure(p, previous, runs, excluded):
 
 def snapshot(db, home, p, raw):
     jobs = store.jobs(db, "WHERE state IN " + store.LIVE)
-    runs = db.execute("SELECT nonce,job_id,started_at FROM runs WHERE ended_at IS NULL").fetchall()
+    runs = db.execute("SELECT nonce,job_id,started_at,launch FROM runs WHERE ended_at IS NULL").fetchall()
     nonces = {r["nonce"]: r["job_id"] for r in runs}
+    on_mps = {r["job_id"] for r in runs if r["launch"] and json.loads(r["launch"]).get("mps")}
     starts = {r["job_id"]: r["started_at"] for r in runs}
     usage = {j: raw["usage"].get(n, {}) for n, j in nonces.items()}
     by_id = {j["id"]: j for j in jobs}
@@ -118,7 +132,8 @@ def snapshot(db, home, p, raw):
     leases = store.leases(db)
     for lease in leases:
         j = by_id[lease["job"]]
-        lease.update(run=j["run"], name=j["name"], session=j["session"], started_at=starts.get(j["id"]))
+        lease.update(run=j["run"], name=j["name"], session=j["session"], started_at=starts.get(j["id"]),
+                     mps=j["id"] in on_mps)
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
     drains = store.meta(db, "drains", {})
     gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]

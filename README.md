@@ -99,6 +99,8 @@ gtb fleet doctor     # 逐台检查 ssh、daemon、版本、策略；同版本�
 
 每个项目在仓库根目录放一份 `.gpu-turbo.json`，登记各台机器上的 `cwd` 和 `setup`。agent 第一次在某台机器上配好环境后会自己登记，格式见 skill。`gtb sync` 把仓库同步到各台机器。
 
+想让同一张卡上的几个任务真正并发（而不是分时轮流），可以在 fleet.json 里给主机加 `"mps": true`：该机的 daemon 会给用到的卡起一个本账号的 CUDA MPS，单卡任务默认接进去，声明了 `--vram` 的任务按预留封顶显存。个别任务用 `--no-mps` 退出。机制、开关和限制见 [DESIGN §8.5](docs/DESIGN.md)。
+
 ## 常用命令
 
 ```bash

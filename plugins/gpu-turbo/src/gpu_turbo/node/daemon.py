@@ -11,7 +11,7 @@ import traceback
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key, scaled
-from . import probe, store
+from . import mps, probe, store
 from .common import acquire, atomic, locked, node_command, read_json, service_env
 from .supervisor import orphan_signal
 
@@ -310,7 +310,7 @@ def tick(db, home):
     runs = db.execute("SELECT run_id,nonce FROM runs WHERE ended_at IS NULL").fetchall()
     excluded = probe.service_pids(home, runs)
     previous = store.meta(db, "raw", {})
-    raw = probe.measure(p, previous, runs, excluded)
+    raw = probe.measure(p, previous, runs, excluded, mps.root(home, p))
     expired = []
     observed = {r["run_id"]: observe_run(home, r, excluded) for r in runs}
     now = time.time()
@@ -384,9 +384,24 @@ def dispatch(db, home, status):
                         AND (dispatched_at IS NULL OR dispatched_at<=?)""",
                      (now - status["policy"]["supervisor_retry_s"],)).fetchall()
     for r in due:
+        r = dict(r)
+        card = json.loads(r["launch"]).get("mps")
+        problem = None
+        if card is not None:
+            # Outside the transaction: starting a control daemon takes a moment and RPCs must not wait.
+            try:
+                mps.start(home, status["policy"], card)
+            except mps.Unavailable as exc:
+                problem = str(exc)
         with store.transaction(db, True):
             j, = store.jobs(db, "WHERE id=?", (r["job_id"],))
             intent = j.get("intent") or r["intent"]
+            if problem is not None and not (home / "runs" / r["run_id"] / "launch.json").exists():
+                # The job still runs, on the same card without MPS; only the owner's view records why.
+                r["launch"] = json.dumps(mps.without(json.loads(r["launch"])))
+                db.execute("UPDATE runs SET launch=? WHERE run_id=?", (r["launch"], r["run_id"]))
+                store.event(db, status["policy"]["host"], "mps.unavailable", j,
+                            dict(run=r["run_id"], gpu_uuid=card, reason=problem), now)
             try:
                 started = launch(home, r, intent)
             except OSError as exc:
@@ -413,10 +428,14 @@ def serve(home, lock, generation_start):
         (home / "snapshot.json").unlink(missing_ok=True)
         wake = home / "wake"
         wake.touch()
+        idle_mps = {}
         while True:
             before = wake.stat().st_mtime_ns
             status = tick(db, home)
             dispatch(db, home, status)
+            in_use = {json.loads(row[0]).get("mps") for row in db.execute(
+                "SELECT launch FROM runs WHERE ended_at IS NULL")}
+            mps.reap(home, status["policy"], in_use, idle_mps, time.time())
             with store.transaction(db, True):
                 requested = store.meta(db, "shutdown")
                 if requested is not None:

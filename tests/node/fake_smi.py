@@ -14,7 +14,8 @@ elif args == ["--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,
     time.sleep(state.get("delay", 0))
     for index, used in enumerate(state["used"]):
         free = "[N/A]" if index in state.get("bad", []) else 24576 - used
-        print("%d, GPU-%d, test GPU, 24576, %d, %s, 0" % (index, index, used, free))
+        util = state.get("util", [])[index] if index < len(state.get("util", [])) else 0
+        print("%d, GPU-%d, test GPU, 24576, %d, %s, %d" % (index, index, used, free, util))
 elif args == ["pmon", "-c", "1", "-s", "u"]:
     print(state.get("pmon", ""))
 else:

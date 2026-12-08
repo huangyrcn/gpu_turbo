@@ -16,7 +16,8 @@ DEFAULTS = dict(vram_margin_mib=512, foreign_headroom_mib=2048, clean_threshold_
                 squeeze_foreign=True, reserve_empty=0, reserve_patience_s=600, starvation_after_s=600,
                 gpus_allowed=None, elastic=True, cpu_reserve=2, mem_reserve_mib=8192, tags=[], tick_busy_s=2,
                 tick_idle_s=15, log_retention_days=7, claim_ttl_s=600, settle_min_s=180, settle_window_s=300,
-                probe_timeout_s=10, idle_warn_s=900, term_grace_s=30, supervisor_retry_s=30)
+                probe_timeout_s=10, idle_warn_s=900, term_grace_s=30, supervisor_retry_s=30,
+                mps=False, mps_idle_stop_s=600, mps_mem_limit=True, mps_dir=None)
 
 
 def home_dir():
@@ -58,11 +59,12 @@ def policy(home, overrides):
             valid = v is None or isinstance(v, list) and all(type(i) is int and i >= 0 for i in v)
         elif k == "tags":
             valid = strings(v)
-        elif k in ("log_dir", "scratch"):
-            valid = isinstance(v, str) and os.path.isabs(v) and "\0" not in v
+        elif k in ("log_dir", "scratch", "mps_dir"):
+            valid = (isinstance(v, str) and os.path.isabs(v) and "\0" not in v
+                     or k == "mps_dir" and v is None)
         elif k == "host":
             valid = isinstance(v, str) and bool(v)
-        elif k in ("elastic", "squeeze_foreign"):
+        elif k in ("elastic", "squeeze_foreign", "mps", "mps_mem_limit"):
             valid = type(v) is bool
         elif k in result:
             valid = number(v) and (k not in ("tick_busy_s", "tick_idle_s", "probe_timeout_s") or v > 0)
@@ -129,4 +131,5 @@ def node_command(*args):
 
 def service_env():
     return {k: v for k, v in os.environ.items()
-            if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI")}
+            if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI",
+                                                         "GPU_TURBO_MPS_CONTROL")}

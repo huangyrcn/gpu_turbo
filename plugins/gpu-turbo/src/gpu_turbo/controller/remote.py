@@ -112,6 +112,29 @@ def raw():
                 end=(proc / "stat").read_text().splitlines()[0], ncores=os.cpu_count())
 
 
+def mps_control(binary="nvidia-cuda-mps-control"):
+    search = [os.environ.get("PATH", os.defpath), "/usr/sbin", "/usr/bin", "/usr/local/cuda/bin"]
+    return shutil.which(binary, path=os.pathsep.join(search))
+
+
+def mps_quit():
+    """Stop this host's MPS control daemons. Each one waits for its remaining clients before exiting."""
+    try:
+        base = Path(json.loads((STATE / "policy.json").read_text()).get("mps_dir") or STATE / "mps")
+    except (OSError, ValueError):
+        base = STATE / "mps"
+    control = mps_control()
+    if not control or not base.is_dir():
+        return
+    for d in base.iterdir():
+        if (d / "pipe").is_dir():
+            env = dict(os.environ, CUDA_MPS_PIPE_DIRECTORY=str(d / "pipe"), CUDA_MPS_LOG_DIRECTORY=str(d / "log"))
+            try:
+                subprocess.run([control], input="quit\n", env=env, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+
 def doctor():
     guard = STATE / "daemon.lock"
     alive = False
@@ -139,7 +162,8 @@ def doctor():
     except (FileNotFoundError, subprocess.TimeoutExpired):
         smi = False
     return dict(ssh=True, python=list(sys.version_info[:3]), flock=working, daemon=alive,
-                nvidia_smi=smi, crontab=bool(shutil.which("crontab")) and cron("check"), **installed())
+                nvidia_smi=smi, crontab=bool(shutil.which("crontab")) and cron("check"),
+                mps_control=bool(mps_control() and mps_control("nvidia-cuda-mps-server")), **installed())
 
 
 def main():
@@ -168,6 +192,7 @@ def main():
             (STATE / "wake").touch()
             with (STATE / "daemon.lock").open() as f:
                 fcntl.flock(f, fcntl.LOCK_SH)
+            mps_quit()
         return True
 
 
