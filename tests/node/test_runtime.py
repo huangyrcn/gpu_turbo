@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import shlex
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 from gpu_turbo import kernel
 from gpu_turbo.node import daemon, probe, rpc, store, supervisor
-from gpu_turbo.node.common import acquire, atomic, locked, policy, read_json
+from gpu_turbo.node.common import acquire, atomic, locked, policy, policy_hash, read_json
 from gpu_turbo.node.supervisor import LIBC
 
 NODE = [sys.executable, "-m", "gpu_turbo", "node"]
@@ -900,6 +901,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((card["external_mib"], card["external"]), (0, []))
         lease, = card["leases"]
         self.assertEqual((lease["mps"], lease["observed_mib"], lease["util"]), (True, 500, 40))
+
+    def test_mps_fields_at_defaults_keep_the_old_policy_hash(self):
+        p = policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2))
+        old = {k: v for k, v in p.items() if k not in ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")}
+        digest = hashlib.sha256(json.dumps(old, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(policy_hash(p), digest)
+        self.assertNotEqual(policy_hash(policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2, mps=True))), digest)
+
+    def test_mem_limit_policy_field(self):
+        self.assertIsNone(policy(self.home, {})["mem_limit_mib"])
+        self.assertEqual(policy(self.home, dict(mem_limit_mib=358400))["mem_limit_mib"], 358400)
+        for bad in (0, -1, "1G"):
+            with self.assertRaises(ValueError):
+                policy(self.home, dict(mem_limit_mib=bad))
 
     def test_mps_policy_fields(self):
         p = policy(self.home, dict(mps=True, mps_idle_stop_s=30, mps_mem_limit=False, mps_dir="/run/x"))
