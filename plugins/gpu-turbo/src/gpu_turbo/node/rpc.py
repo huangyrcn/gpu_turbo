@@ -7,7 +7,7 @@ import time
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
-from . import daemon, probe, query, share_shadow, store
+from . import daemon, probe, query, share_shadow, store, utilization
 from .common import (LOG_CHUNK, VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
                      number, policy, policy_hash, strings)
 
@@ -396,7 +396,9 @@ def read_op(db, home, op, a, p):
         raw = store.meta(db, "raw", {})
         fresh_probe = time.time() - raw.get("ts", 0) > 5
         if fresh_probe:
-            raw, _, _ = probe.sample(db, home, p, raw)
+            previous = raw
+            raw, _, _ = probe.sample(db, home, p, previous)
+            utilization.reuse_averages(raw, previous)
         with store.transaction(db):
             status = probe.snapshot(db, home, store.effective(db, home), raw)
             if (status["policy"].get("gpu_cap_share") or {}).get("shadow"):

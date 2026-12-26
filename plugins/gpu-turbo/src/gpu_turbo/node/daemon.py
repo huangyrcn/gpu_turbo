@@ -11,7 +11,7 @@ import traceback
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import claim_deadline, profile_key, suggested_vram
-from . import mps, probe, share_shadow, store
+from . import mps, probe, share_shadow, store, utilization
 from .common import acquire, atomic, locked, node_command, read_json, service_env
 from .supervisor import orphan_signal
 
@@ -359,11 +359,13 @@ def extra_cap(db, status, now):
     store.put(db, "gpu_cap_days", dict(sorted(days.items())[-30:]))
 
 
-def tick(db, home, shadow_input=None):
+def tick(db, home, shadow_input=None, load_history=None):
     with store.transaction(db, True):
         p = store.flush_policy(db, home)
     previous = store.meta(db, "raw", {})
     raw, runs, excluded = probe.sample(db, home, p, previous)
+    if load_history is not None:
+        load_history.observe(raw)
     expired = []
     observed = {r["run_id"]: observe_run(home, r, excluded) for r in runs}
     now = time.time()
@@ -482,6 +484,7 @@ def serve(home, lock, generation_start):
         lock.truncate()
         lock.write(str(os.getpid()))
         lock.flush()
+        store.index_active_runs(db)
         # daemon 离线期间没有采样，不能把这段时间记在上一次的卡状态上。
         db.execute("DELETE FROM meta WHERE key='day_sample'")
         (home / "snapshot.json").unlink(missing_ok=True)
@@ -489,10 +492,11 @@ def serve(home, lock, generation_start):
         wake.touch()
         idle_mps = {}
         observer = share_shadow.Observer()
+        load_history = utilization.LoadHistory()
         while True:
             before = wake.stat().st_mtime_ns
             shadow_input = {}
-            status = tick(db, home, shadow_input)
+            status = tick(db, home, shadow_input, load_history)
             dispatch(db, home, status)
             observer.observe(db, shadow_input, status["gpus"])
             in_use = {json.loads(row[0]).get("mps") for row in db.execute(

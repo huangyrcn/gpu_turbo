@@ -1,4 +1,5 @@
 from .accounting import ACTIVE, card_cap, classify, share_room, unattributed, with_others
+from .balance import balance_new_cards
 from .capacity import MemoryBudget, drained_mib, retry_ceiling
 from .lifecycle import elastic_vram, profile_key, request_mib
 
@@ -70,7 +71,8 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
     reserved = clean[slots:] if now - job["arrived_at"] >= policy["reserve_patience_s"] else []
 
     def fit_order(card):
-        return card["util"], card["sched_free_mib"], card["index"]
+        avg = card.get("util_avg_120s")
+        return (card["util"] if avg is None else avg), card["sched_free_mib"], card["index"]
 
     shared = sorted(own, key=fit_order) + sorted(ext, key=fit_order)
     if need is not None and retry is None and (pack or res["light"]):
@@ -213,6 +215,7 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
     queue = {jid: dict(starving=False, skipped_since=j["skipped_since"], blocked_reason=None)
              for jid, j in waiting.items()}
     grants, bypassed = {}, {}
+    packed = set()
     whole_jobs = {jid: j for jid, j in waiting.items() if j["res"]["gpus"][0]
                   and (j["res"]["exclusive"] or request_mib(j, profiles) is None)
                   and set(j["tags"]).issubset(policy["tags"])}
@@ -292,6 +295,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             if len(picks) < minimum:
                 reason = _gpu_reason(job, need, cards.values(), picks, policy, now)
                 bypassed[jid] = shape
+            elif pack:
+                packed.add(jid)
         if reason is not None:
             queue[jid]["blocked_reason"] = reason
             if jid == hungry:
@@ -338,4 +343,5 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
             if mark_drain(job, []):
                 break
     drains = {g["uuid"]: g["drain_job"] for g in cards.values() if g["drain_job"] is not None}
+    balance_new_cards(snapshot["gpus"], cards, grants, waiting, packed)
     return dict(grants=list(grants.values()), queue=queue, drains=drains, last_grant_at=last, retry_caps=retry_caps)

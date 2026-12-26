@@ -1,6 +1,6 @@
 ---
 name: gpu-turbo
-description: 使用 GPU Turbo 0.3.2 查询 SSH 计算节点、解释排队原因、提交和等待 GPU/CPU 实验、核查断线回执。适用于已配置的工作站。
+description: 使用 GPU Turbo 0.3.3 查询 SSH 计算节点、解释排队原因、提交和等待 GPU/CPU 实验、核查断线回执。适用于已配置的工作站。
 ---
 
 # GPU Turbo 实验

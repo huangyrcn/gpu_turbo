@@ -963,6 +963,53 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(store.leases(self.db))
         self.assertFalse((self.home / "ran").exists())
 
+    def test_active_index_covers_sampling_and_dispatch_on_existing_data(self):
+        self.db.executemany("INSERT INTO runs(run_id,state,ended_at) VALUES (?,?,?)",
+                            [(str(i), "succeeded", i) for i in range(1000)]
+                            + [("a", "starting", None), ("b", "running", None)])
+        store.index_active_runs(self.db)
+        store.index_active_runs(self.db)
+        for where, expected in [("ended_at IS NULL", {"a", "b"}),
+                                ("state='starting' AND (dispatched_at IS NULL OR dispatched_at<=0)", {"a"})]:
+            sql = "SELECT * FROM runs WHERE " + where
+            plan = self.db.execute("EXPLAIN QUERY PLAN " + sql).fetchone()[3]
+            self.assertIn("active_runs", plan)
+            self.assertEqual({r["run_id"] for r in self.db.execute(sql)}, expected)
+        self.db.execute("UPDATE runs SET state='succeeded',ended_at=1 WHERE run_id='a'")
+        self.assertEqual([r[0] for r in self.db.execute("SELECT run_id FROM runs WHERE ended_at IS NULL")], ["b"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM runs").fetchone()[0], 1002)
+
+    def test_tick_ranks_external_cards_by_scheduler_mean(self):
+        history = daemon.utilization.LoadHistory()
+        now = time.monotonic()
+        for age in (125, 105, 85, 65, 45, 25):
+            history.observe(dict(clock=now - age, procs={}, cards=[
+                dict(uuid="GPU-%d" % i, apps=[dict(pid=900001 + i)], healthy=True, util=u)
+                for i, u in enumerate((90, 0))]))
+        self.gpus([1024, 1024], apps="GPU-0, 900001, 1024\nGPU-1, 900002, 1024", util=[0, 90])
+        p = store.effective(self.db, self.home)
+        rpc.submit(self.db, [self.spec("pick", cpus=None)], p, time.time())
+        snap = daemon.tick(self.db, self.home, load_history=history)
+        self.assertEqual([c["util"] for c in snap["gpus"]], [0, 90])
+        self.assertEqual([c["util_avg_120s"] for c in snap["gpus"]], [75, 15])
+        self.assertEqual(store.leases(self.db)[0]["gpu_index"], 1)
+
+    def test_balanced_assignments_reach_launch_environment(self):
+        self.gpus([0] * 4)
+        specs = [self.spec("a%02d" % i, cpus=None, group="batch") for i in range(25)]
+        for spec in specs:
+            spec["res"]["vram_mib"] = 1400
+        specs.append(self.spec("z", cpus=None))
+        rpc.submit(self.db, specs, store.effective(self.db, self.home), time.time())
+        snap = daemon.tick(self.db, self.home)
+        cards = {l["job"]: l["gpu_index"] for l in store.leases(self.db)}
+        self.assertEqual(len(cards), 26)
+        self.assertEqual(sorted(len(c["leases"]) for c in snap["gpus"]), [3, 7, 8, 8])
+        for job_id, launch in self.db.execute("SELECT job_id, launch FROM runs"):
+            env = json.loads(launch)["env"]
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], str(cards[job_id]))
+            self.assertEqual(env["GPU_TURBO_GPU_UUIDS"], "GPU-%d" % cards[job_id])
+
     def test_tick_reads_one_snapshot_and_leaves_unchanged_queue(self):
         status = self.prepared([self.spec("a"), self.spec("waiting", tags=["absent"])])
         self.launch_file(status, "a")

@@ -35,6 +35,13 @@ CREATE TABLE host_day(day TEXT PRIMARY KEY, total REAL, leased REAL, external RE
 """
 
 
+def index_active_runs(db):
+    # Both scheduler scans must stay cheap enough to maintain the rolling load window.
+    # Only the daemon installs this partial index, including on existing databases.
+    db.execute("""CREATE INDEX IF NOT EXISTS active_runs ON runs(ended_at)
+                  WHERE ended_at IS NULL OR state='starting'""")
+
+
 def connect(home):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(str(home / "state.db"), timeout=30, isolation_level=None)
