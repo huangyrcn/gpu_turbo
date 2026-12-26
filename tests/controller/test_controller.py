@@ -188,9 +188,15 @@ class Controller(ControllerFixture):
         self.assertIn("--host", self.call("submit", "--", "true", code=2)["error"])
 
     def test_c3_version_and_policy(self):
+        self.t.calls.clear()
         self.t.versions["a"] = "0.0.9"
         self.client.metadata.clear()
-        self.client.status("a")
+        with self.assertRaisesRegex(RPCError, "不自动部署"):
+            self.client.status("a")
+        self.assertEqual(self.t.versions["a"], "0.0.9")
+        self.assertNotIn(("a", "upload"), self.t.calls)
+        # Only an explicit administrative deployment may replace an old node.
+        self.client.deploy("a", False)
         ops = [op for h, op in self.t.calls if h == "a"]
         self.assertEqual(ops.count("upload"), 1)
         self.assertLess(ops.index("shutdown"), ops.index("ensure"))
@@ -199,10 +205,14 @@ class Controller(ControllerFixture):
         self.client.status("a")
         self.t.sims["a"].policy = dict(self.t.sims["a"].policy, cpu_reserve=11)
         self.t.calls.clear()
-        self.client.status("a")
-        self.assertEqual([op for _, op in self.t.calls], ["status", "set_policy", "status"])
+        with patch("time.sleep") as wait, self.assertRaises(RPCError) as raised:
+            self.client.status("a")
+        self.assertEqual(raised.exception.kind, "policy_mismatch")
+        self.assertEqual(wait.call_count, len(self.client.POLICY_RETRY_S))
+        self.assertEqual(self.t.sims["a"].policy["cpu_reserve"], 11)
+        self.assertNotIn(("a", "set_policy"), self.t.calls)
         self.t.protocol = 2
-        with self.assertRaisesRegex(local.Failure, "请升级 gtb"):
+        with self.assertRaisesRegex(RPCError, "不自动部署"):
             self.client.status("a")
         self.assertNotIn(("a", "upload"), self.t.calls)
 

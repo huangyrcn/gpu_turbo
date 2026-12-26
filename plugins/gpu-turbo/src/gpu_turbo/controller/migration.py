@@ -1,3 +1,4 @@
+import socket
 import sys
 import time
 
@@ -59,7 +60,10 @@ def migrate(client, snaps):
                 if not snaps.get(dest, {}).get("deployed"):
                     continue
                 spec = successor_spec(job, job["successor"])
+            # Local follower patch: only start migrations for jobs submitted from this machine;
+            # other controllers move their own jobs. Rolling forward "migrating" jobs stays shared.
             elif (job["state"] == "queued" and not job["pinned"] and len(job["hosts"]) > 1
+                  and (job.get("owner") or {}).get("controller") == socket.gethostname()
                   and snaps[source]["ts"] - job["arrived_at"] > 60):
                 successor = uid("j")
                 spec = successor_spec(job, successor)

@@ -1,6 +1,7 @@
 from contextlib import closing
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import time
 from unittest.mock import patch
@@ -65,7 +66,8 @@ class Migration(ControllerFixture):
     transport = Nodes
 
     def submit(self, jid="old", h="a", **fields):
-        spec = dict(id=jid, owner=dict(session="s"), project="p", command="echo ran", res=dict(cpus=1, exclusive=True),
+        owner = dict(session="s", controller=socket.gethostname())
+        spec = dict(id=jid, owner=owner, project="p", command="echo ran", res=dict(cpus=1, exclusive=True),
                     variants={k: dict(cwd="/" + k) for k in ("a", "b")}, enqueued_at=self.t.now - 99,
                     run_ids=["run-" + jid], retries_oom=0, priority=80, group="g-array", array_index=2)
         spec.update(fields)

@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import closing
 import json
 from pathlib import Path
+import socket
 import subprocess
 import time
 from unittest.mock import patch
@@ -51,9 +52,10 @@ class FinalReview(ControllerFixture):
         # An earlier release may already have left an obsolete policy on disk.
         self.client.enqueue("a", "set_policy", policy=self.client.policy("a"))
         self.client.config["hosts"]["a"]["gpus_allowed"] = [0]
-        with patch.object(self.t, "rpc", side_effect=record):
+        with patch.object(self.t, "rpc", side_effect=record), patch.object(self.client, "POLICY_RETRY_S", ()):
             self.pump()
-        self.assertEqual(sent, [[0]])
+        # A follower discards obsolete policies and never pushes a replacement.
+        self.assertEqual(sent, [])
         self.assertFalse(self.client.pending())
 
     def test_denied_exec_removed_before_replay(self):
@@ -188,7 +190,7 @@ class DatabaseReview(ControllerFixture):
         self.t.sims["a"].external[0] = [24000]
         self.t.sims["b"].ncores = 6
         self.client.write("a", "submit", jobs=[dict(id="cpu-default", kind="batch", command="true",
-                          project="p", owner=dict(session="s"), res=dict(exclusive=True),
+                          project="p", owner=dict(session="s", controller=socket.gethostname()), res=dict(exclusive=True),
                           variants={h: dict(cwd="/") for h in ("a", "b")}, retries_oom=0, run_ids=["run"])])
         self.t.tick("a")
         self.t.now += 61
@@ -207,7 +209,8 @@ class PumpCost(ControllerFixture):
         cfg = dict(self.client.config, hosts={h: dict(ssh=[h]) for h in hosts})
         nodes = Nodes(cfg)
         client = Client(cfg, nodes)
-        specs = [dict(id="j%d" % i, kind="reserve", owner=dict(session="s"), project="p",
+        owner = dict(session="s", controller=socket.gethostname())
+        specs = [dict(id="j%d" % i, kind="reserve", owner=dict(owner), project="p",
                       res=dict(exclusive=True), variants={h: dict(cwd="/") for h in hosts}) for i in range(100)]
         with closing(nodes.db("a")) as db:
             rpc.submit(db, specs, nodes.sims["a"].policy, nodes.now)

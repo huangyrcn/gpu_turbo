@@ -25,6 +25,7 @@ class Client:
         self.transport = transport or Transport(self.config)
         self.hosts = list(self.config["hosts"])
         self.metadata = {}
+        self.node_hashes = {}
         self.outbox = paths()[1] / "outbox"
 
     def select(self, names):
@@ -48,23 +49,54 @@ class Client:
             req["req_id"] = uid("r")
         return req
 
-    def invoke(self, h, req):
-        req = dict(req, client=dict(req["client"], version=VERSION, content_hash=content_hash()))
+    # Allow transient policy changes to settle without pushing local settings.
+    # The node rejected the operation before execution. Keep the same request ID.
+    POLICY_RETRY_S = (2, 4, 8, 16)
+
+    # Follow the node's host memory limit. The node still checks every other field.
+    def node_policy_hash(self, h):
+        client = dict(version=VERSION, content_hash=content_hash())  # no policy_hash: never a mismatch
+        status = self.transport.rpc(h, dict(v=1, op="status", args={}, client=client))
+        return policy_hash(dict(self.policy(h), mem_limit_mib=status["policy"].get("mem_limit_mib")))
+
+    def rpc(self, h, req):
+        if "policy_hash" not in req["client"]:
+            return self.transport.rpc(h, req)
+        if h in self.node_hashes:
+            req = dict(req, client=dict(req["client"], policy_hash=self.node_hashes[h]))
         try:
             return self.transport.rpc(h, req)
         except RPCError as exc:
-            if exc.kind == "version_mismatch":
-                self.metadata.pop(h, None)
-                installed = self.meta(h)["version"]
-                if version(installed) >= version(VERSION):
-                    raise RPCError(dict(code="version_mismatch", message="请升级 gtb")) from exc
-                self.deploy(h, False, explicit=False)
-            elif exc.kind == "policy_mismatch":
-                self.push_policy(h)
-                req = dict(req, client=dict(req["client"], policy_hash=policy_hash(self.policy(h))))
-            else:
+            if exc.kind != "policy_mismatch":
                 raise
-        return self.transport.rpc(h, req)
+            try:
+                current = self.node_policy_hash(h)
+            except RPCError:
+                raise exc
+            if current == req["client"]["policy_hash"]:
+                raise
+        # The rejected request did not run, so it is resent unchanged (same req_id for writes).
+        result = self.transport.rpc(h, dict(req, client=dict(req["client"], policy_hash=current)))
+        self.node_hashes[h] = current
+        return result
+
+    def invoke(self, h, req):
+        req = dict(req, client=dict(req["client"], version=VERSION, content_hash=content_hash()))
+        for wait in self.POLICY_RETRY_S + (None,):
+            try:
+                return self.rpc(h, req)
+            except RPCError as exc:
+                # The follower never auto-deploys or overwrites shared settings.
+                if exc.kind == "version_mismatch":
+                    raise RPCError(dict(code="version_mismatch", message=h + ": 节点版本与本地 gtb " + VERSION +
+                                        " 不一致；本机不自动部署，先对齐本地版本")) from exc
+                if exc.kind != "policy_mismatch":
+                    raise
+                if wait is None:
+                    raise RPCError(dict(code="policy_mismatch", message=h + ": 主机策略与本地 fleet.json 不一致（mem_limit_mib 以外的项），"
+                                        "等待约 30 秒仍未恢复；本机不推送策略，按服务器 "
+                                        "~/.local/state/gpu-turbo/policy.json 更新 fleet.json")) from exc
+                time.sleep(wait)
 
     def read(self, h, op, **args):
         return self.invoke(h, self.request(h, op, args))
@@ -406,8 +438,8 @@ class Client:
     def doctor(self, h):
         p = self.policy(h)
         checks = self.transport.remote(h, "doctor")
-        checks["policy_hash"] = bool(checks["daemon"] and self.read(h, "hello")["policy_hash"] ==
-                                     policy_hash(p))
+        live = checks["daemon"] and self.read(h, "hello")["policy_hash"]
+        checks["policy_hash"] = bool(live and (live == policy_hash(p) or live == self.node_policy_hash(h)))
         accel = p.get("accelerator", "auto")
         if accel == "npu":
             smi_ok = bool(checks.get("npu_smi"))
@@ -453,7 +485,7 @@ class Client:
         if stale:
             def snapshot(h):
                 # A footer reads an installed node. It never probes a bare host or starts an upgrade.
-                return dict(self.transport.rpc(h, self.request(h, "status", {})), deployed=True)
+                return dict(self.rpc(h, self.request(h, "status", {})), deployed=True)
             now = time.time()
             return local.update_snapshots(parallel(stale, snapshot, deadline=time.monotonic() + 3), now)
         return recent

@@ -314,6 +314,9 @@ def fleet_cmd(a, client):
         return dict(config=str(local.paths()[0])), 0
     if op == "pump-agent":
         return pump_agent(a.mode == "on"), 0
+    # Another controller maintains the shared node program and crontab.
+    if op in ("deploy", "autostart", "uninstall") and os.environ.get("GTB_ALLOW_FLEET_ADMIN") != "1":
+        raise Failure("gtb fleet " + op + " 已在本机禁用：节点由另一位部署者维护；确需执行时设 GTB_ALLOW_FLEET_ADMIN=1")
     if op == "uninstall":
         client.select([a.host])
         return client.uninstall(a.host, a.force), 0
