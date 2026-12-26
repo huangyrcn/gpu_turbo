@@ -1300,6 +1300,10 @@ class RuntimeTests(unittest.TestCase):
         for bad in (dict(gpu_cap_extra=extra), dict(gpu_cap=1, gpu_cap_extra=[1]), dict(gpu_cap=1, gpu_cap_extra={}),
                     dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[2, 1])),
                     dict(gpu_cap=1, gpu_cap_extra=dict(extra, cpu_max=85)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, cpu_max=0)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, empty_s=False)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, empty_s=-1)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, empty_s=float("inf"))),
                     dict(gpu_cap=1, gpu_cap_extra=dict(extra, job_s=7200))):
             atomic(self.home / "local.json", bad)
             p = store.effective(self.db, self.home)
@@ -1308,6 +1312,14 @@ class RuntimeTests(unittest.TestCase):
         # Without the extra fields the plain cap works as before and the old state is ignored.
         atomic(self.home / "local.json", dict(gpu_cap=1))
         self.assertNotIn("gpu_cap_state", store.effective(self.db, self.home))
+
+    def test_immediate_expansion_in_single_tick(self):
+        self.gpus([0] * 5)
+        atomic(self.home / "local.json", dict(gpu_cap=2, gpu_cap_extra=dict(keep_empty=[1, 1], empty_s=0, cpu_max=1)))
+        result = self.prepared([self.spec("wide", res=dict(gpus=[4, 4], vram_mib=512, cpus=1))])
+        self.assertEqual(result["policy"]["gpu_cap_state"]["cap"], 4)
+        self.assertEqual(len(store.leases(self.db)), 4)
+        self.assertEqual(self.state("wide"), "starting")
 
     def test_local_extra_card_opens_for_a_job_without_a_time_limit(self):
         self.gpus([0, 0, 0])

@@ -171,7 +171,8 @@ def _gpu_reason(job, need, cards, available, policy, now):
         elif job["retry_gpu_uuid"] == g["uuid"] and g["leases"]:
             cause = "previous OOM, waiting for clean card"
         elif limits.room is not None and not g["leases"] and not limits.opens(g):
-            cause = "empty for less than %d min" % (extra["empty_s"] // 60)
+            cause = ("empty for less than %d min" % (extra["empty_s"] // 60)
+                     if extra["empty_s"] else "waiting for an eligible clean card")
         elif limits.room is not None and not g["leases"]:
             cause = "%d-card cap allows %d more" % (cap, limits.room)
         else:

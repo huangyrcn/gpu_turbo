@@ -13,7 +13,7 @@ import time
 
 from .query import locked
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -164,8 +164,7 @@ def local_limits(home):
         keep = extra.get("keep_empty")
         if not (isinstance(keep, list) and keep and all(type(n) is int and n >= 0 for n in keep)
                 and keep == sorted(keep)
-                and all(type(extra[k]) in (int, float) and extra[k] > 0 for k in EXTRA_DEFAULTS)
-                and extra["cpu_max"] <= 1):
+                and number(extra["empty_s"]) and number(extra["cpu_max"]) and 0 < extra["cpu_max"] <= 1):
             return broken("invalid gpu_cap_extra")
         result["gpu_cap_extra"] = extra
     if data.get("gpu_cap_share") is not None:

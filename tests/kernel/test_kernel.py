@@ -206,6 +206,54 @@ class KernelTests(unittest.TestCase):
         for now in range(start, stop, step):
             sim.step(now)
 
+    def test_zero_wait_handles_wide_jobs_and_batches_immediately(self):
+        for floor, n, keep in [(5, 10, (1, 1, 1, 1)), (3, 4, (0,)), (2, 6, (1, 2))]:
+            maximum = floor + len(keep)
+            for wide in (True, False):
+                sim = self.extra_sim(n=n, floor=floor, keep=keep)
+                sim.policy["gpu_cap_extra"]["empty_s"] = 0
+                if wide:
+                    sim.jobs.clear()
+                    sim.submit(job("wide", gpus=(maximum, maximum), exclusive=True))
+                sim.step(1)  # first sample, after the full batch has arrived
+                self.assertEqual(len(self.held(sim)), maximum)
+                self.assertGreaterEqual(n - maximum, keep[-1])
+
+    def test_zero_wait_never_skips_spares_cpu_health_or_draining(self):
+        sim = self.extra_sim(floor=5, keep=(1, 1, 1, 1), n=10)
+        sim.policy["gpu_cap_extra"]["empty_s"] = 0
+        cards = sim.snapshot()["gpus"]
+        cpu = dict(ncores=64, busy_ema=0)
+
+        def limit(held, empty, load=cpu, **old):
+            sample = [dict(c, leases=[dict(granted_at=1)] if i < held else [],
+                           healthy=i < held + empty) for i, c in enumerate(cards)]
+            state = dict(ts=9, leased=held, opened_at=9, **old)
+            return extra_cards(sample, sim.policy, state, load, 10)
+
+        self.assertEqual(limit(6, 4)["cap"], 9)  # one second after the previous expansion
+        self.assertEqual(limit(3, 3)["cap"], 5)  # fill two base slots, leave the last card alone
+        self.assertEqual(limit(5, 2)["cap"], 6)
+        self.assertEqual(limit(5, 5, dict(cpu, busy=64))["cap"], 5)
+        self.assertEqual(limit(7, 3, draining=["GPU-0"])["cap"], 6)
+        self.assertFalse(limit(6, 0)["draining"])  # shortage must still last a minute
+        sim.policy["gpus_allowed"] = list(range(7))
+        self.assertEqual(limit(5, 5)["cap"], 6)
+        sim.policy["gpus_allowed"] = None
+        sim.policy["gpu_cap_extra"]["keep_empty"] = [1, 2, 2, 3]
+        self.assertEqual(limit(5, 5)["cap"], 8)
+        self.assertEqual(limit(5, 3)["cap"], 6)
+
+    def test_zero_wait_does_not_bypass_external_stability(self):
+        sim = self.share_sim({0: [17000, 17000, 17000, 17000]}, cap=3, extra=(0,),
+                             others=1., ours=1., jobs=4)
+        sim.policy["gpu_cap_extra"]["empty_s"] = 0
+        self.run_sim(sim, 0, 600)
+        sim.step(599)
+        self.assertEqual(self.held(sim), [])
+        sim.step(600)
+        self.assertEqual(len(self.held(sim)), 3)
+
     def test_extra_cards_open_in_steps_and_leave_empty_cards(self):
         sim = self.extra_sim()
         self.run_sim(sim, 0, 600)

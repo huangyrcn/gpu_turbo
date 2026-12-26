@@ -139,7 +139,7 @@ def mark_capped(cards, policy):
 
 
 def extra_cards(cards, policy, state, cpu, now):
-    """Advance the `gpu_cap_extra` state by one tick: whether one more card may open, and which must drain.
+    """Advance the `gpu_cap_extra` state by one tick: how many cards may open, and which must drain.
 
     `keep_empty[n]` empty cards must be left for others while gtb holds the n-th card beyond `gpu_cap`.
     A card counts as openable after `empty_s` without use. A shortage that lasts SETTLE_S drains a card,
@@ -158,7 +158,8 @@ def extra_cards(cards, policy, state, cpu, now):
     shared = {c["uuid"] for c in leased if with_others(c, policy)}
     seen = state.get("empty_since", {})
     since = {c["uuid"]: seen.get(c["uuid"], now) for c in empty}
-    ready = [c["uuid"] for c in empty if now - since[c["uuid"]] >= extra["empty_s"]
+    immediate = extra["empty_s"] == 0
+    ready = [c["uuid"] for c in empty if (immediate or now - since[c["uuid"]] >= extra["empty_s"])
              and (policy["gpus_allowed"] is None or c["index"] in policy["gpus_allowed"])]
     uuids = {c["uuid"] for c in leased}
     draining = [u for u in state.get("draining", ()) if u in uuids][:max(0, len(leased) - floor)]
@@ -187,6 +188,18 @@ def extra_cards(cards, policy, state, cpu, now):
     cap, hold = max(floor, len(active)), None
     if draining:
         hold = "a card is still draining"
+    elif immediate:
+        # A single wide job may need the full expansion before it can start. Charge
+        # the still unused base slots too, so opening them cannot consume the spare.
+        while cap < top:
+            need = cap + 1 - count + spare(cap + 1)
+            if len(ready) < need:
+                hold = "needs %d empty cards, %d now" % (need, len(ready))
+                break
+            if busy >= extra["cpu_max"]:
+                hold = "host CPU %d%% busy, must be under %d%%" % (busy * 100, extra["cpu_max"] * 100)
+                break
+            cap += 1
     elif floor <= count < top:
         need = spare(count + 1) + 1
         if len(ready) < need:
