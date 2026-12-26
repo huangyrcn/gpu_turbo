@@ -64,6 +64,7 @@ def grant(db, home, status, now):
             store.save(db, job)
     for c in status["gpus"]:
         c.update(kernel.classify(dict(c, drain_job=decision["drains"].get(c["uuid"])), p))
+    status["gpus"] = kernel.mark_capped(status["gpus"], p)
     status["last_grant_at"] = decision["last_grant_at"]
     store.put(db, "drains", decision["drains"])
     store.put(db, "last_grant_at", decision["last_grant_at"])
@@ -233,6 +234,15 @@ def reconcile_run(db, home, status, raw, nonces, j, r, seen, utils, now):
                 store.save(db, j)
             errors = {}
             sig = signal.SIGKILL if now - j["orphan_cancel_at"] >= p["term_grace_s"] else signal.SIGTERM
+            spec = json.loads(r["launch"])
+            if spec.get("mps"):
+                # As the supervisor does: end MPS GPU work before the signal (mps.terminate).
+                checked = set(j.get("mps_checked", []))
+                pids = {pid for pid in orphans if pid not in checked and mps.dies_from(pid, sig)}
+                if pids:
+                    mps.note(folder, mps.terminate(mps.pipe_env(spec["env"]), pids, sig, timeout=5))
+                    j["mps_checked"] = sorted(checked | pids)
+                    store.save(db, j)
             for pid in orphans:
                 error = orphan_signal(pid, r["nonce"], sig)
                 if error:
@@ -307,6 +317,48 @@ def count_day(db, status, now):
     store.put(db, "day_sample", [now, [len(cards), leased, external, idle, 0 if waiting else idle]])
 
 
+def share_cap(db, status, now):
+    """Advance the node-local record of how steady other users' memory is on each card."""
+    p = status["policy"]
+    if p.get("gpu_cap_share"):
+        p["gpu_share_state"] = kernel.watch_others(status["gpus"], p, p["gpu_share_state"], now)
+        store.put(db, "gpu_share_state", p["gpu_share_state"])
+        status["gpus"] = kernel.mark_capped(status["gpus"], p)
+
+
+def extra_cap(db, status, now):
+    """Advance the node-local extra-card state, log its changes and count per day how it went."""
+    p = status["policy"]
+    if not p.get("gpu_cap_extra"):
+        return
+    old = p["gpu_cap_state"]
+    new = kernel.extra_cards(status["gpus"], p, old, status["cpu"], now)
+    p["gpu_cap_state"] = new
+    store.put(db, "gpu_cap_state", new)
+    status["gpus"] = kernel.mark_capped(status["gpus"], p)
+    index = {c["uuid"]: c["index"] for c in status["gpus"]}
+    before, after = set(old.get("draining", ())), set(new["draining"])
+    notes = ["GPU%s %s" % (index.get(u), what) for what, changed in (
+        ("starts to drain", after - before), ("no longer drains", before - after)) for u in changed]
+    more = new["leased"] - max(old.get("leased", new["leased"]), p["gpu_cap"])
+    if more > 0:
+        notes.append("opened %d extra" % more)
+    if notes:
+        print("%s extra cards: %s; %d held, %d empty" % (time.strftime("%F %T"), ", ".join(sorted(notes)),
+              new["leased"], new["empty"]), file=sys.stderr, flush=True)
+    days = store.meta(db, "gpu_cap_days", {})
+    day = days.setdefault(time.strftime("%F", time.localtime(now)),
+                          dict(seconds=0, none_empty=0, extra=0, opened=0, drained=0))
+    passed = min(max(0, now - old.get("ts", now)), 120)
+    day["seconds"] += passed
+    day["none_empty"] += passed * (old.get("empty") == 0)
+    day["extra"] += passed * max(0, old.get("leased", 0) - p["gpu_cap"])
+    day["shared"] = day.get("shared", 0) + passed * old.get("shared", 0)
+    day["opened"] += max(0, more)
+    day["drained"] += len(after - before)
+    store.put(db, "gpu_cap_days", dict(sorted(days.items())[-30:]))
+
+
 def tick(db, home):
     with store.transaction(db, True):
         p = store.flush_policy(db, home)
@@ -335,6 +387,8 @@ def tick(db, home):
         for c in status["gpus"]:
             c["leases"] = [l for l in c["leases"] if jobs[l["job"]]["state"] != "expired"]
         status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
+        share_cap(db, status, now)
+        extra_cap(db, status, now)
         grant(db, home, status, now)
         count_day(db, status, now)
         if now - store.meta(db, "last_cleanup", 0) >= 3600:

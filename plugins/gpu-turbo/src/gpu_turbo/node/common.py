@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.19"
+VERSION = "0.2.25"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -116,13 +116,92 @@ def policy(home, overrides):
     return result
 
 
+# Node-local limits from <home>/local.json. Controllers never push or hash them, so a host owner can
+# set them without every controller agreeing on a new policy. A local `gpus_allowed` replaces the pushed
+# card set; the pushed one is kept under PUSHED_GPUS so the hash and policy.json still match controllers.
+LOCAL_KEYS = ("gpu_cap", "gpu_cap_prefer", "gpu_cap_extra", "gpu_cap_share")
+LOCAL_FILE_KEYS = LOCAL_KEYS + ("gpus_allowed",)
+PUSHED_GPUS = "pushed_gpus_allowed"
+NOT_PUSHED = LOCAL_KEYS + ("gpu_cap_state", "gpu_share_state", "local_error", PUSHED_GPUS)
+EXTRA_DEFAULTS = dict(empty_s=600, cpu_max=0.85)
+SHARE_DEFAULTS = dict(ours=0.2, others=0.6, steady_s=600)
+
+
+def local_limits(home):
+    """Read the node-local limits. A broken file closes every new card rather than lifting the cap."""
+    def broken(reason):
+        return dict(gpu_cap=0, gpu_cap_prefer=[], local_error=reason)
+    path = home / "local.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return broken("unreadable local.json")
+    result = {}
+    cap = data.get("gpu_cap") if isinstance(data, dict) else None
+    prefer = data.get("gpu_cap_prefer", []) if isinstance(data, dict) else None
+    if not isinstance(data, dict) or set(data) - set(LOCAL_FILE_KEYS):
+        return broken("unknown fields in local.json")
+    if "gpus_allowed" in data:
+        cards = data["gpus_allowed"]
+        if not (cards is None or isinstance(cards, list) and all(type(i) is int and i >= 0 for i in cards)):
+            return broken("invalid gpus_allowed")
+        result["gpus_allowed"] = cards
+    if cap is not None:
+        if type(cap) is not int or cap < 0:
+            return broken("invalid gpu_cap")
+        if not (isinstance(prefer, list) and all(type(i) is int and i >= 0 for i in prefer)):
+            return broken("invalid gpu_cap_prefer")
+        result.update(gpu_cap=cap, gpu_cap_prefer=prefer)
+    if data.get("gpu_cap_extra") is not None:
+        extra = data["gpu_cap_extra"]
+        if cap is None or not isinstance(extra, dict) or set(extra) - set(EXTRA_DEFAULTS) - {"keep_empty"}:
+            return broken("invalid gpu_cap_extra")
+        extra = dict(EXTRA_DEFAULTS, **extra)
+        keep = extra.get("keep_empty")
+        if not (isinstance(keep, list) and keep and all(type(n) is int and n >= 0 for n in keep)
+                and keep == sorted(keep)
+                and all(type(extra[k]) in (int, float) and extra[k] > 0 for k in EXTRA_DEFAULTS)
+                and extra["cpu_max"] <= 1):
+            return broken("invalid gpu_cap_extra")
+        result["gpu_cap_extra"] = extra
+    if data.get("gpu_cap_share") is not None:
+        share = data["gpu_cap_share"]
+        if cap is None or not isinstance(share, dict) or set(share) - set(SHARE_DEFAULTS):
+            return broken("invalid gpu_cap_share")
+        share = dict(SHARE_DEFAULTS, **share)
+        if not (all(type(v) in (int, float) and v > 0 for v in share.values())
+                and share["ours"] <= 1 and share["others"] <= 1):
+            return broken("invalid gpu_cap_share")
+        result["gpu_cap_share"] = share
+    return result
+
+
+def apply_local(p, local):
+    """The effective policy: the pushed one with node-local limits on top."""
+    result = dict(p, **{k: v for k, v in local.items() if k != "gpus_allowed"})
+    if "gpus_allowed" in local:
+        result[PUSHED_GPUS] = p["gpus_allowed"]
+        result["gpus_allowed"] = local["gpus_allowed"]
+    return result
+
+
+def pushed(p):
+    """The policy as controllers pushed it, without node-local limits."""
+    result = {k: v for k, v in p.items() if k not in NOT_PUSHED}
+    if PUSHED_GPUS in p:
+        result["gpus_allowed"] = p[PUSHED_GPUS]
+    return result
+
+
 # Policy fields added in 0.2.12. At their defaults they stay out of the hash, so 0.2.11
 # controllers, which do not know them, still match a node that keeps them at the defaults.
 HASH_OPTIONAL = ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")
 
 
 def policy_hash(p):
-    p = {k: v for k, v in p.items() if not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
+    p = {k: v for k, v in pushed(p).items() if not (k in HASH_OPTIONAL and v == DEFAULTS[k])}
     return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -178,4 +257,4 @@ def service_env():
     return {k: v for k, v in os.environ.items()
             if not k.startswith("GPU_TURBO_") or k in ("GPU_TURBO_HOME", "GPU_TURBO_NVIDIA_SMI",
                                                        "GPU_TURBO_NPU_SMI", "GPU_TURBO_ACCELERATOR",
-                                                       "GPU_TURBO_MPS_CONTROL")}
+                                                       "GPU_TURBO_MPS_CONTROL", "GPU_TURBO_SHM_MIN_MIB")}

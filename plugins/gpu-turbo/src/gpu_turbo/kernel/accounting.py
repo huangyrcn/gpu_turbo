@@ -1,4 +1,5 @@
 import math
+from typing import NamedTuple, Optional
 
 from .capacity import cgroup_room, margin
 from .lifecycle import restore_whole, update_lease
@@ -7,6 +8,8 @@ from .lifecycle import restore_whole, update_lease
 ACTIVE = {"starting", "running", "orphaned", "granted"}
 HOST_WARMUP_S = 30
 LARGE_JOB_MIB = 32 * 1024
+SETTLE_S = 60  # how long a shortage must last, and the gap between opening extra cards
+STEADY = 0.05  # other users' memory is steady while it moves by at most this share of the card
 
 
 def memory_floor(total, policy):
@@ -18,13 +21,181 @@ def memory_ceiling(mem, policy):
     return min(total - memory_floor(total, policy), mem.get("cgroup_limit_mib", total))
 
 
+class CardLimits(NamedTuple):
+    """What the node-local cap allows now; every field is empty or None without a cap."""
+    blocked: set = frozenset()  # leased cards that take no new work until they drain
+    room: Optional[int] = None  # unleased cards that may still be opened
+    ready: Optional[set] = None  # only these unleased cards may be opened (None: any clean card)
+    squeeze: bool = False  # an unleased card that others use may be opened (see `gpu_cap_share`)
+
+    def opens(self, card):
+        return self.ready is None or card["uuid"] in self.ready
+
+
+def _keep_rank(policy):
+    rank = {index: n for n, index in enumerate(policy.get("gpu_cap_prefer") or ())}
+    return lambda card: (rank.get(card["index"], len(rank)), card["index"])
+
+
+def with_others(card, policy):
+    return card["external_mib"] is not None and card["external_mib"] > policy["clean_threshold_mib"]
+
+
+def others_mib(card):
+    """Memory of other users' processes; unlike `external_mib` it ignores what our own starting jobs add."""
+    return sum(app["used_mib"] for app in card["external"])
+
+
+def watch_others(cards, policy, state, now):
+    """Advance the `gpu_cap_share` state by one tick: since when other users' memory on a card is steady."""
+    # A busy host may take minutes over one tick; only a gap that hides most of the wait starts it anew.
+    if now - state.get("ts", now) > max(2 * SETTLE_S, policy["gpu_cap_share"]["steady_s"] / 2):
+        state = {}
+    steady = {}
+    for card in cards:
+        if card["healthy"] and with_others(card, policy):
+            used = others_mib(card)
+            level, since = state.get("steady", {}).get(card["uuid"], (used, now))
+            steady[card["uuid"]] = ([level, since] if abs(used - level) <= STEADY * card["total_mib"]
+                                    else [used, now])
+    return dict(ts=now, steady=steady)
+
+
+def share_room(card, policy):
+    """How much gtb may still add to a card that others use too, and why when that is too little.
+
+    Memory that others hold tends to jump while their program starts, so gtb moves onto such a card only
+    when their use is moderate and has been steady for `steady_s`. Whoever came first, gtb's own part stays
+    small, which leaves them room to grow.
+    """
+    share, total = policy["gpu_cap_share"], card["total_mib"]
+    if not card["leases"]:
+        if card["external_mib"] > share["others"] * total:
+            return 0, "others hold %d%% of the card, over %d%%" % (
+                100 * card["external_mib"] / total, round(100 * share["others"]))
+        state = policy.get("gpu_share_state") or {}
+        level = state.get("steady", {}).get(card["uuid"])
+        if level is None or state["ts"] - level[1] < share["steady_s"]:
+            return 0, "memory of others changed within %d min" % (share["steady_s"] // 60)
+    ours = sum(max(lease["reserved_mib"], lease["observed_mib"]) for lease in card["leases"])
+    room = max(0, int(share["ours"] * total) - ours)
+    return room, "beside others gtb holds up to %d MiB, %d left" % (share["ours"] * total, room)
+
+
+def card_cap(cards, policy):
+    """Apply the node-local `gpu_cap`: at most that many cards hold gtb leases at once.
+
+    Cards in `gpu_cap_prefer` are kept first when more are leased. With `gpu_cap_extra`, the cap and the
+    draining cards come from the state that `extra_cards` advances each tick. With `gpu_cap_share`, cards
+    that others use may be opened too, but only below `gpu_cap` and only when no card is clean.
+    """
+    cap = policy.get("gpu_cap")
+    if cap is None:
+        return CardLimits()
+    cards = list(cards)
+    used = sorted((c for c in cards if c["leases"]), key=_keep_rank(policy))
+    squeeze = bool(policy.get("gpu_cap_share")) and len(used) < cap and not any(
+        c["healthy"] and not c["leases"] and not with_others(c, policy) and c["drain_job"] is None
+        and (policy["gpus_allowed"] is None or c["index"] in policy["gpus_allowed"]) for c in cards)
+    if not policy.get("gpu_cap_extra"):
+        return CardLimits({c["index"] for c in used[cap:]}, max(0, cap - len(used)), None, squeeze)
+    state = policy.get("gpu_cap_state") or {}
+    draining = set(state.get("draining", ()))
+    return CardLimits({c["index"] for c in used if c["uuid"] in draining},
+                      max(0, max(cap, state.get("cap", cap)) - len(used)),
+                      None if len(used) < cap else set(state.get("ready", ())), squeeze)
+
+
+def mark_capped(cards, policy):
+    limits = card_cap(cards, policy)
+    if limits.room is None:
+        return cards
+    result = []
+    for card in cards:
+        card = classify(dict(card, capped=card["index"] in limits.blocked or not card["leases"]
+                             and (limits.room == 0 or not limits.opens(card))), policy)
+        if card["class"] == "ext":  # show what jobs can really get beside other users
+            room = 0
+            if policy.get("gpu_cap_share"):
+                room = share_room(card, policy)[0] if card["leases"] or limits.squeeze else 0
+            elif card["leases"]:
+                room = card["sched_free_mib"]
+            card["sched_free_mib"] = min(card["sched_free_mib"], room)
+        result.append(card)
+    return result
+
+
+def extra_cards(cards, policy, state, cpu, now):
+    """Advance the `gpu_cap_extra` state by one tick: whether one more card may open, and which must drain.
+
+    `keep_empty[n]` empty cards must be left for others while gtb holds the n-th card beyond `gpu_cap`.
+    A card counts as openable after `empty_s` without use. A shortage that lasts SETTLE_S drains a card,
+    which is only called off once gtb is back at `gpu_cap`. How long jobs will run is unknown, so the card
+    whose longest-running job started last goes first: a job that has run for hours tends to run on.
+    Cards shared with others go last, as giving one back leaves no empty card. Unreadable cards count as
+    not empty.
+    """
+    floor, extra = policy["gpu_cap"], policy["gpu_cap_extra"]
+    keep = extra["keep_empty"]
+    top = floor + len(keep)
+    if now - state.get("ts", now) > 2 * SETTLE_S:  # nobody watched the cards in between
+        state = {}
+    leased = [c for c in cards if c["leases"]]
+    empty = [c for c in cards if c["healthy"] and not c["leases"] and not with_others(c, policy)]
+    shared = {c["uuid"] for c in leased if with_others(c, policy)}
+    seen = state.get("empty_since", {})
+    since = {c["uuid"]: seen.get(c["uuid"], now) for c in empty}
+    ready = [c["uuid"] for c in empty if now - since[c["uuid"]] >= extra["empty_s"]
+             and (policy["gpus_allowed"] is None or c["index"] in policy["gpus_allowed"])]
+    uuids = {c["uuid"] for c in leased}
+    draining = [u for u in state.get("draining", ()) if u in uuids][:max(0, len(leased) - floor)]
+    active = [c for c in leased if c["uuid"] not in draining]
+
+    def spare(count):
+        return keep[min(count, top) - floor - 1] if count > floor else 0
+
+    def drain(card):
+        active.remove(card)
+        draining.append(card["uuid"])
+
+    def lacking():
+        return len(active) > top or len(empty) + len(set(draining) - shared) < spare(len(active))
+
+    short_since = state.get("short_since") or now if lacking() else None
+    if short_since is not None and now - short_since >= SETTLE_S:
+        while lacking():
+            drain(max(active, key=lambda c: (
+                c["uuid"] not in shared, min(l.get("started_at") or l["granted_at"] for l in c["leases"]),
+                _keep_rank(policy)(c))))
+        short_since = None
+    count = len(leased)
+    opened_at = now if count > max(floor, state.get("leased", count)) else state.get("opened_at")
+    busy = max(cpu["busy_ema"], cpu.get("busy", cpu["busy_ema"])) / cpu["ncores"]
+    cap, hold = max(floor, len(active)), None
+    if draining:
+        hold = "a card is still draining"
+    elif floor <= count < top:
+        need = spare(count + 1) + 1
+        if len(ready) < need:
+            hold = "needs %d cards empty for %d min, %d now" % (need, extra["empty_s"] // 60, len(ready))
+        elif busy >= extra["cpu_max"]:
+            hold = "host CPU %d%% busy, must be under %d%%" % (busy * 100, extra["cpu_max"] * 100)
+        elif opened_at is not None and now - opened_at < SETTLE_S:
+            hold = "the last one just opened"
+        else:
+            cap = count + 1
+    return dict(ts=now, cap=cap, max=top, leased=count, shared=len(shared), empty=len(empty),
+                empty_since=since, ready=ready,
+                draining=draining, short_since=short_since, opened_at=opened_at, hold=hold)
+
+
 def classify(card, policy):
     leases = card["leases"]
     held = sum(max(0, item["reserved_mib"] - item["observed_mib"]) for item in leases)
     free = None
     if card["free_mib"] is not None and card["external_mib"] is not None:
         free = card["free_mib"] - held - margin(card, policy)
-    allowed = policy["gpus_allowed"] is None or card["index"] in policy["gpus_allowed"]
+    allowed = (policy["gpus_allowed"] is None or card["index"] in policy["gpus_allowed"]) and not card.get("capped")
     closed = (not allowed or not card["healthy"] or free < 0
               or any(item["exclusive"] for item in leases))
     if closed or card["drain_job"] is not None:

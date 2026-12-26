@@ -1102,6 +1102,34 @@ class RuntimeTests(unittest.TestCase):
         launch = json.loads(self.db.execute("SELECT launch FROM runs WHERE job_id='a'").fetchone()[0])
         self.assertNotIn("mps", launch)
 
+    def test_mps_skipped_when_dev_shm_is_full_for_a_named_shm_driver(self):
+        # 550 drivers keep each MPS server's region in /dev/shm: with it full the server dies at start and
+        # clients fail with error 805. The run then goes without MPS; a running server or an anonymous-shm
+        # driver needs no room there.
+        self.mps_on()
+        full = patch.dict(os.environ, GPU_TURBO_SHM_MIN_MIB=str(10 ** 12))
+        full.start()
+        self.addCleanup(full.stop)
+        self.submit(self.spec("a", "env > a.env"))
+        self.reaches("a", "succeeded")
+        self.assertEqual(self.environment("a.env")["GPU_TURBO_MPS"], "0")
+        data, = self.db.execute("SELECT data FROM events WHERE job='a' AND kind='mps.unavailable'").fetchone()
+        self.assertIn("/dev/shm has", json.loads(data)["reason"])
+        self.assertEqual(self.mps_calls("start"), [])
+        log = self.home / "mps/0/log"
+        log.mkdir(parents=True)
+        (log / "server.log").write_text("[x Server 1] Created named shared memory region /cuda.shm.1\n"
+                                        "[x Server 2] Created anonymous shared memory region mps.shm.0.2\n")
+        self.submit(self.spec("b", "env > b.env"))
+        self.reaches("b", "succeeded")
+        self.assertEqual(self.environment("b.env")["GPU_TURBO_MPS"], "1")
+        # A server already up serves new clients without a new region.
+        (log / "server.log").write_text("[x Server 3] Created named shared memory region /cuda.shm.3\n")
+        self.submit(self.spec("c", "env > c.env"))
+        self.reaches("c", "succeeded")
+        self.assertEqual(self.environment("c.env")["GPU_TURBO_MPS"], "1")
+        self.assertEqual(len(self.mps_calls("start")), 1)
+
     def test_mps_daemon_is_adopted_after_restart_and_stopped_when_idle(self):
         self.mps_on()
         self.submit(self.spec("a", ":"))
@@ -1140,6 +1168,76 @@ class RuntimeTests(unittest.TestCase):
         card = self.call("status")["gpus"][0]
         self.assertEqual((card["mps"], card["external_mib"], card["external"]), (True, 0, []))
 
+    def mps_clients(self):
+        """A job with three fake MPS clients: `plain` dies from SIGTERM, `caught` exits from its own
+        SIGTERM handler, `ignored` ignores SIGTERM and needs SIGKILL."""
+        py = shlex.quote(sys.executable)
+        catch = ("import os,signal,sys,time; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); "
+                 "open('caught','w').write(str(os.getpid())); time.sleep(120)")
+        ignore = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                  "open('ignored','w').write(str(os.getpid())); time.sleep(120)")
+        return "\n".join(["export FAKE_MPS_CLIENT=1", "sleep 120 & echo $! > plain",
+                          "%s -c %s &" % (py, shlex.quote(catch)), "%s -c %s &" % (py, shlex.quote(ignore)),
+                          "unset FAKE_MPS_CLIENT", "while [ ! -f finish ]; do sleep .05; done"])
+
+    def client_pids(self, *names):
+        self.until(lambda: all((self.home / f).exists() and (self.home / f).read_text().strip() for f in names))
+        return [int((self.home / f).read_text()) for f in names]
+
+    def decoy_client(self):
+        """An MPS client of another run on the same card."""
+        env = dict(os.environ, FAKE_MPS_CLIENT="1", CUDA_MPS_PIPE_DIRECTORY=str(self.home / "mps/0/pipe"))
+        decoy = subprocess.Popen(["sleep", "120"], env=env)
+        self.children.append(decoy)
+        self.addCleanup(lambda: decoy.terminate() if decoy.poll() is None else None)
+        return decoy
+
+    def test_mps_cancel_ends_gpu_work_before_the_signal_that_kills(self):
+        # Killing an MPS client with GPU work in flight can fault the server and end every client on the
+        # card; terminate_client first ends the work safely. Clients of other runs are left alone.
+        self.mps_on(term_grace_s=2)
+        self.submit(self.spec("a", self.mps_clients()))
+        plain, caught, ignored = self.client_pids("plain", "caught", "ignored")
+        decoy = self.decoy_client()
+        self.call("cancel", id="a")
+        self.reaches("a", "cancelled")
+        records = read_json(self.home / "runs/a-1/terminate.json")
+        # plain: before SIGTERM. caught: never, its handler exits normally. ignored: before SIGKILL.
+        self.assertEqual([(r["signal"], r["terminated"]) for r in records if r["terminated"]],
+                         [(signal.SIGTERM, [plain]), (signal.SIGKILL, [ignored])])
+        self.assertEqual(sorted(c["client"] for c in self.mps_calls("terminate")), sorted([plain, ignored]))
+        self.assertTrue(all(not r["failed"] and "error" not in r for r in records))
+        self.assertTrue(all(not Path("/proc", str(pid)).exists() for pid in (plain, caught, ignored)))
+        self.assertIsNone(decoy.poll())
+
+    def test_mps_orphan_cancel_ends_gpu_work_first(self):
+        self.mps_on()
+        cmd = "export FAKE_MPS_CLIENT=1; sleep 120 & echo $! > plain; unset FAKE_MPS_CLIENT; " \
+              "trap '' TERM; while [ ! -f finish ]; do sleep .05; done"
+        self.submit(self.spec("a", cmd))
+        plain, = self.client_pids("plain")
+        decoy = self.decoy_client()
+        os.kill(read_json(self.home / "runs/a-1/started.json")["pid"], signal.SIGKILL)
+        self.reaches("a", "orphaned")
+        self.call("cancel", id="a")
+        self.reaches("a", "lost")
+        records = read_json(self.home / "runs/a-1/terminate.json")
+        self.assertEqual([(r["signal"], r["terminated"]) for r in records if r["terminated"]],
+                         [(signal.SIGTERM, [plain])])
+        self.assertEqual([c["client"] for c in self.mps_calls("terminate")], [plain])
+        self.assertFalse(Path("/proc", str(plain)).exists())
+        self.assertIsNone(decoy.poll())
+
+    def test_mps_terminate_records_failures_and_never_raises(self):
+        from gpu_turbo.node import mps
+        with patch.dict(os.environ, GPU_TURBO_MPS_CONTROL="/nonexistent/control"):
+            record = mps.terminate(dict(CUDA_MPS_PIPE_DIRECTORY=str(self.home)), {1}, signal.SIGTERM)
+        self.assertEqual((record["terminated"], record["checked"]), ([], 1))
+        self.assertIn("error", record)
+        self.assertEqual(mps.numbers("Server 99 not found\n12\n 34 \n"), [12, 34])
+        self.assertTrue(mps.dies_from(os.getpid(), signal.SIGKILL))
+        self.assertFalse(mps.dies_from(2 ** 22 + 7, signal.SIGTERM))  # no such process
+
     def test_mps_fields_at_defaults_keep_the_old_policy_hash(self):
         p = policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2))
         old = {k: v for k, v in p.items() if k not in ("mps", "mps_idle_stop_s", "mps_mem_limit", "mps_dir")}
@@ -1148,6 +1246,113 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((p["mps"], p["mps_mem_limit"]), (True, False))  # MPS on by default, no hard cap
         for changed in (dict(mps=False), dict(mps_mem_limit=True)):
             self.assertNotEqual(policy_hash(policy(self.home, dict(mem_limit_mib=1024, reserve_empty=2, **changed))), digest)
+
+    def test_local_card_cap_stays_out_of_policy(self):
+        self.gpus([0, 0, 0])
+        before = self.call("hello")["policy_hash"]
+        atomic(self.home / "local.json", dict(gpu_cap=0, gpu_cap_prefer=[]))
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertEqual(store.effective(self.db, self.home)["gpu_cap"], 0)
+        changed = self.call("set_policy", policy=dict(self.settings, reserve_empty=1))
+        self.until(lambda: read_json(self.home / "policy.json").get("reserve_empty") == 1)
+        self.assertEqual(self.call("hello")["policy_hash"], changed["policy_hash"])
+        self.assertFalse({"gpu_cap", "gpu_cap_prefer", "local_error"} & set(read_json(self.home / "policy.json")))
+        self.assertEqual(store.effective(self.db, self.home)["gpu_cap"], 0)
+        cards = self.call("status")["gpus"]
+        self.assertEqual([(c["allowed"], c["class"], c["capped"]) for c in cards], [(False, "closed", True)] * 3)
+        for bad in ("oops", dict(gpu_cap=-1), dict(gpu_cap=2, gpu_cap_prefer="0"), dict(gpu_cap=1, extra=1)):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual(p["gpu_cap"], 0)  # a broken file must not lift the cap
+            self.assertIn("local_error", p)
+            self.assertEqual(policy_hash(p), changed["policy_hash"])
+
+    def test_local_extra_cards_state_and_validation(self):
+        self.gpus([0, 0, 0, 0])
+        before = self.call("hello")["policy_hash"]
+        extra = dict(keep_empty=[1, 2], empty_s=1)
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=extra))
+        self.until(lambda: self.call("status")["policy"].get("gpu_cap_state", {}).get("max") == 3)
+        p = self.call("status")["policy"]
+        self.assertEqual(p["gpu_cap_extra"], dict(keep_empty=[1, 2], empty_s=1, cpu_max=0.85))
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertFalse({"gpu_cap_extra", "gpu_cap_state"} & set(read_json(self.home / "policy.json")))
+        self.until(lambda: store.meta(self.db, "gpu_cap_days") is not None)
+        day, = store.meta(self.db, "gpu_cap_days").values()
+        self.assertEqual(set(day), {"seconds", "none_empty", "extra", "shared", "opened", "drained"})
+        for bad in (dict(gpu_cap_extra=extra), dict(gpu_cap=1, gpu_cap_extra=[1]), dict(gpu_cap=1, gpu_cap_extra={}),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[2, 1])),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, cpu_max=85)),
+                    dict(gpu_cap=1, gpu_cap_extra=dict(extra, job_s=7200))):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_extra"))
+            self.assertNotIn("gpu_cap_extra", p)
+        # Without the extra fields the plain cap works as before and the old state is ignored.
+        atomic(self.home / "local.json", dict(gpu_cap=1))
+        self.assertNotIn("gpu_cap_state", store.effective(self.db, self.home))
+
+    def test_local_extra_card_opens_for_a_job_without_a_time_limit(self):
+        self.gpus([0, 0, 0])
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=dict(keep_empty=[1], empty_s=1, cpu_max=1)))
+        self.submit(*[self.spec(jid, "sleep 60") for jid in ("one", "two", "three")])
+        self.until(lambda: [self.state(jid) for jid in ("one", "two", "three")].count("running") == 2)
+        state = self.call("status")["policy"]["gpu_cap_state"]
+        self.assertEqual((state["leased"], state["max"]), (2, 2))
+        waiting, = [jid for jid in ("one", "two", "three") if self.state(jid) == "queued"]
+        self.until(lambda: "2-card cap reached" in (
+            store.jobs(self.db, "WHERE id=?", (waiting,))[0]["blocked_reason"] or ""))
+        self.until(lambda: list(store.meta(self.db, "gpu_cap_days").values())[0]["opened"] == 1)
+
+    def test_local_share_settings_and_state(self):
+        self.gpus([4096, 4096])
+        before = self.call("hello")["policy_hash"]
+        local = dict(gpu_cap=1, gpu_cap_share=dict(steady_s=1), gpu_cap_extra=dict(keep_empty=[0], empty_s=1))
+        atomic(self.home / "local.json", local)
+        self.submit(self.spec("beside", "sleep 60", res=dict(gpus=[1, 1], vram_mib=1024, cpus=1)),
+                    self.spec("large", "sleep 60"))
+        self.reaches("beside", "running")
+        p = self.call("status")["policy"]
+        self.assertEqual(p["gpu_cap_share"], dict(ours=0.2, others=0.6, steady_s=1))
+        self.assertEqual(len(p["gpu_share_state"]["steady"]), 2)
+        self.assertEqual(self.call("hello")["policy_hash"], before)
+        self.assertFalse({"gpu_cap_share", "gpu_share_state"} & set(read_json(self.home / "policy.json")))
+        self.assertEqual(self.state("large"), "queued")
+        self.until(lambda: "beside others gtb holds up to" in (
+            store.jobs(self.db, "WHERE id=?", ("large",))[0]["blocked_reason"] or ""))
+        total = self.call("status")["gpus"][0]["total_mib"]
+        self.assertLessEqual(max(c["sched_free_mib"] for c in self.call("status")["gpus"] if c["class"] == "ext"),
+                             0.2 * total - 1024)
+        for bad in (dict(gpu_cap_share={}), dict(gpu_cap=1, gpu_cap_share=[1]),
+                    dict(gpu_cap=1, gpu_cap_share=dict(ours=20)), dict(gpu_cap=1, gpu_cap_share=dict(others=0)),
+                    dict(gpu_cap=1, gpu_cap_share=dict(steady_s="1")), dict(gpu_cap=1, gpu_cap_share=dict(more=1))):
+            atomic(self.home / "local.json", bad)
+            p = store.effective(self.db, self.home)
+            self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_share"))
+            self.assertNotIn("gpu_cap_share", p)
+
+    def test_local_gpus_allowed_replaces_the_pushed_card_set(self):
+        self.gpus([0, 0, 0])
+        first = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[0]))
+        self.until(lambda: read_json(self.home / "policy.json").get("gpus_allowed") == [0])
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, False, False])
+        atomic(self.home / "local.json", dict(gpus_allowed=None, gpu_cap=2))
+        self.assertEqual(self.call("hello")["policy_hash"], first["policy_hash"])
+        p = store.effective(self.db, self.home)
+        self.assertEqual((p["gpus_allowed"], p["pushed_gpus_allowed"], p["gpu_cap"]), (None, [0], 2))
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, True, True])
+        # A later push replaces only the pushed set; the local one still decides.
+        again = self.call("set_policy", policy=dict(self.settings, gpus_allowed=[1], reserve_empty=1))
+        self.until(lambda: read_json(self.home / "policy.json").get("gpus_allowed") == [1])
+        self.assertNotIn("pushed_gpus_allowed", read_json(self.home / "policy.json"))
+        self.assertEqual(self.call("hello")["policy_hash"], again["policy_hash"])
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [True, True, True])
+        atomic(self.home / "local.json", dict(gpus_allowed=[2]))
+        self.assertEqual([c["allowed"] for c in self.call("status")["gpus"]], [False, False, True])
+        atomic(self.home / "local.json", dict(gpus_allowed="all"))
+        p = store.effective(self.db, self.home)
+        self.assertEqual((p["gpu_cap"], p["gpus_allowed"]), (0, [1]))
+        self.assertEqual(policy_hash(p), again["policy_hash"])
 
     def test_mem_limit_policy_field(self):
         self.assertIsNone(policy(self.home, {})["mem_limit_mib"])

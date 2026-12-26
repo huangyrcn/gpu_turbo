@@ -61,7 +61,7 @@
   `memory.free` 取驱动实报值（不是 total − used，驱动自己还保留几百 MiB）；容量每卡实时读，不按型号写死。
 - **I3 只会多算**：归不到 lease 的显存都已经体现在 `memory.free` 里，同时该 lease 的 `observed` 记 0，预留全额再扣一次。探测顺序固定为“进程 → 整卡 → 进程”，每个进程的 `observed` 取前后两次读数的较小值：进程在两次读数之间无论是增长还是释放，都不会让可用量被高估。
 - **I4 绝不碰不是自己起的进程**：supervisor 只向**自己的直接子进程**发信号（它是 subreaper，孤儿子孙会过继给它，逐轮收割）。supervisor 已死时，只在用户显式 cancel 时处理遗留进程，由 daemon 执行（daemon 唯一会发信号的路径）：经 pidfd 打开 → 核对 environ 中本次 run 的 nonce → `pidfd_send_signal`；拿不到 pidfd 就只报告不杀。rpc 进程从不发信号。同 uid 不等于归属（`ucloud`、`me` 是多人共用账号）。
-- **I5 主机策略**：`gpus_allowed` 之外的卡永不授予（l40 的 GPU3）；干净卡至少留 `reserve_empty` 张，只有任务等待超过 `reserve_patience_s` 才可动用（3090 的 2 张）；优先级不能绕过保留；大文件目录用主机策略给出的 `scratch`（4090x4 只用 `/dev/shm`）。
+- **I5 主机策略**：`gpus_allowed` 之外的卡永不授予（l40 的 GPU3）；干净卡至少留 `reserve_empty` 张，只有任务等待超过 `reserve_patience_s` 才可动用（3090 的 2 张）；优先级不能绕过保留；大文件目录用主机策略给出的 `scratch`（4090x4 只用 `/dev/shm`）。宿主机本地的 `local.json` 可以再限制同时持有 gtb 租约的卡数（可随空卡数在设定范围内增减），或替换推送来的 `gpus_allowed`（见 §主机策略末段）。
 - **I6 写操作幂等**：每个写 RPC 带客户端生成的 `req_id`，宿主机按 `req_id` 去重并重放原结果。任务 id、run id 由客户端生成。首次投递前把完整请求（含 `req_id` 与目标机器）写进本地 outbox，确认后删除；重试只发往同一台机器。宿主机上 id 已存在的 submit 一律是 duplicate。
 - **I7 lease 一定会结束**：run 的进程全部消失、显式释放、认领超时三者之一。supervisor 死了而进程还在 → orphaned，继续记账直到进程消失。
 - **I8 任务不丢**：被接受的任务要么处于可见的非终态，要么进入终态；事件至少投递一次。
@@ -135,7 +135,7 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 路径：
 
 - 代码：`~/.local/share/gpu-turbo/gpu_turbo.pyz`。
-- 状态：`~/.local/state/gpu-turbo/`：`state.db`、`daemon.lock`、`daemon.log`、`policy.json`、`wake`、`runs/<run_id>/{run.lock,started.json,exit.json,cancel}`。
+- 状态：`~/.local/state/gpu-turbo/`：`state.db`、`daemon.lock`、`daemon.log`、`policy.json`、可选的 `local.json`、`wake`、`runs/<run_id>/{run.lock,started.json,exit.json,cancel}`。
 - 日志：`<log_dir>/<run_id>.log`，`log_dir` 来自主机策略。终态 run 的日志与 run 目录保留 `log_retention_days`（默认 7）天后由 daemon 清理。
 
 ## 6. 资源记账
@@ -208,7 +208,7 @@ run 非零退出且日志尾部 64 KB 命中 **CUDA 显存** OOM 特征（如 `C
 - reserve：没有活跃 run 且距 `max(granted_at, 上一个 run 结束)` 超过 `claim_ttl_s` → `expired`。
 - 每进程 GPU 利用率 <3% 持续 `idle_warn_s`（900）→ `job.idle` 事件（利用率未知的进程不判定）。任务设了 `idle_timeout_s` 则到时终止（没有默认值）。orphaned 的 run 不自动终止，只响应显式 cancel。
 - `time_limit_s` 到期 → 终止，状态 `timeout`。
-- 终止的做法只有一种：daemon 在 run 目录写 `cancel` 文件（含原因），supervisor 轮询到后对直接子进程 SIGTERM，宽限 30 s 后 SIGKILL。
+- 终止的做法只有一种：daemon 在 run 目录写 `cancel` 文件（含原因），supervisor 轮询到后对直接子进程 SIGTERM，宽限 30 s 后 SIGKILL。走 MPS 的 run 在信号之前先结束 GPU 工作，见 §8.5“取消与结束”。
 
 ### 6.7 账本（记卡）
 
@@ -322,7 +322,7 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 `ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.19"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.25"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
@@ -364,9 +364,10 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 
 - **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
 - **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
-- **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答 → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。
+- **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答，或者（0.2.23）这张卡需要新起 MPS server、本机驱动把 server 的共享内存放在 `/dev/shm`、而 `/dev/shm` 余量不足 64 MiB → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。`/dev/shm` 一条的来历：UCloud 4090 的 550 驱动给每个 MPS server 在 `/dev/shm` 建一个 4 KiB 的命名区域，`/dev/shm` 写满时 server 刚起就退出，control daemon 反复重起，客户端一律报 CUDA error 805（12-14 4090x4 实测）；580、595 驱动用匿名共享内存，不受影响。驱动用哪种，从各卡 `server.log` 最后记下的那种区域判断，查不到时按命名区域处理；卡上已有 server 在服务时，新客户端直接接入，不检查。
 - **显存上限。** 主机开启 `mps_mem_limit`（默认 false）、且任务填写了 `--vram` 或 `--fixed-vram` 时，GTB 设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（按 §6.5 处理）。上限包括客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的口径一致。MPS 上限在启动时定下，后续调度预留变化只影响共卡记账。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
+- **取消与结束（0.2.22）**：NVIDIA 不支持在 MPS 客户端还有 GPU 工作时用信号结束它，server 可能因此进入致命错误，把同卡所有客户端一起结束。3090、l40 上出现过 5 次：取消一个任务，同卡别的项目跑了 10 多小时的任务随之报 CUDA 错误退出。所以 supervisor 每次发信号前，先找出本 run 进程树里会被这个信号直接杀死的进程：SIGKILL 是全部进程；SIGTERM 是没有捕获、也没有忽略它的进程。再经该卡的 control daemon 查 `get_server_list` / `get_client_list`，对其中属于这些进程的客户端调用 `terminate_client <server> <client>`。该客户端之后的 CUDA 调用报 `cudaErrorMpsClientTerminated`，随后照常发信号；同卡其他客户端不受影响。自己处理 SIGTERM 的进程不受这一步影响，仍可在宽限期内存检查点、正常退出；宽限期满仍在的进程，在 SIGKILL 前再处理一次。每个进程只查一次，结果追加到 `runs/<rid>/terminate.json`（信号、查过的进程数、每个 server 的客户端数、已结束和失败的客户端）。查询或终止失败只记录，信号照发。supervisor 已死、用户显式 cancel 的 orphaned run 由 daemon 按同样规则处理，对象是核对过 nonce 的遗留进程。已在跑的 run 仍由启动时的 supervisor 代码管理，升级后启动的 run 才会这样结束。
 - **观测**：`gtb status` 在开着 MPS 的卡和走 MPS 的 lease 后面标 `mps`；快照字段见附录 A.1。
 
 | 主机策略 | 默认 | 含义 |
@@ -403,6 +404,26 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 ```
 
 `gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：按 §6.3 的 `managed_mib` 记账，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
+
+宿主机本地限制（0.2.20 起）：`~/.local/state/gpu-turbo/local.json` 可写 `{"gpu_cap": 6, "gpu_cap_prefer": [4, 5]}`。`gpu_cap` 是同时持有 gtb 租约的卡数上限，卡号不固定：未到上限时只开干净卡，不挤到有外部进程的卡上；同一轮里的多卡任务、范围请求和饥饿腾卡都计入。超过上限时（例如刚写入上限），先按 `gpu_cap_prefer` 的顺序、再按卡号保留卡，其余持有租约的卡不再授予，任务自然结束后退出。排队原因写明 `N-card cap reached` 或 `over the N-card cap, draining`，`status` 中这些卡标 `capped` 且 `allowed` 为 false。这两个字段不写进 `policy.json`、不计入 policy hash，任何 controller 推送策略都不会改动它们，所以主机所有者可以单方面设定；daemon 每轮重读，改动几秒内生效。文件无法解析或字段非法时按 `gpu_cap: 0` 处理并在策略中给出 `local_error`，即停止开新卡而不是放开上限；删除文件即取消上限。用临时文件加 `mv` 原子替换。
+
+0.2.24 起可在 `gpu_cap` 之上再按空卡数加卡，例如 `{"gpu_cap": 5, "gpu_cap_extra": {"keep_empty": [1, 1, 1]}}`：`gpu_cap` 变为保底张数，`keep_empty` 第 n 项是持有第 `gpu_cap`+n 张卡时要给别人留的空卡数，项数决定最多多开几张（此例最多 8 张）。可选字段及默认值：`empty_s` 600、`cpu_max` 0.85。任务长短和时限不影响能用哪些卡；0.2.24 的 `job_s` 已取消，0.2.25 起写了它按非法字段处理。规则如下。
+
+- **加卡**：有任务放不下，且连续空了 `empty_s` 的干净卡在开完一张后仍够 `keep_empty`，整机 CPU 占用低于 `cpu_max`，没有卡正在退，距上次加卡满 60 s，才把上限加一。一次一张，只开已空满 `empty_s` 的卡。读不到的卡不算空卡。
+- **退卡**：空卡数低于当前张数对应的 `keep_empty` 并持续 60 s 时，选一张卡停止授予，直到空卡够留或只剩 `gpu_cap` 张。先选没有外部进程的卡，因为退掉与别人共用的卡空不出整卡；再选“跑得最久的任务”开始得最晚的那张：任务何时结束无法预知，已经跑了很久的多半还要跑很久。不终止任务；开始退后，即使空卡数回升也退到底，只有持有的卡数已回到 `gpu_cap` 才取消。
+- 状态在策略的 `gpu_cap_state` 中给出：`cap` 当前上限、`max` 最多张数、`draining`、`ready`、`empty` 和 `hold`（此刻不能加卡的原因，也附在排队原因末尾）。每次加卡、退卡写入 `daemon.log`；`meta` 表的 `gpu_cap_days` 按天累计空卡为 0 的秒数、多用的卡秒数和加退次数，保留 30 天。超过 2 分钟没有轮询时丢弃旧状态，从头计时。
+- 配了 `gpu_cap_extra` 的主机不再看策略里的 `reserve_empty`，给别人留几张空卡只由 `keep_empty` 决定。`keep_empty` 可以是 0，即不留空卡。
+- 字段非法时同样按 `gpu_cap: 0` 加 `local_error` 处理。0.2.23 及更早的节点不认识 `gpu_cap_extra`，会按字段非法停止开新卡，所以回滚前先把 `local.json` 改回不含它的写法。
+
+0.2.25 起可用 `gpu_cap_share` 允许与外部进程共卡，例如 `{"gpu_cap": 3, "gpu_cap_share": {"ours": 0.2, "others": 0.6, "steady_s": 600}}`，三个字段都可省略，默认值即此例。两个比例都按整卡显存算，不同容量的卡用同一套设定。没有配置它时，有卡数上限的主机仍只开干净卡。
+
+- **只在不足 `gpu_cap` 张、又没有干净卡时挤**：外部占用不超过 `others`，并且连续 `steady_s` 变化不超过整卡的 5%，才可开这张卡，先选利用率最低的。到了 `gpu_cap` 张，再开的只能是干净卡。`steady_s` 从外部占用首次超过 `clean_threshold_mib` 算起，用外部进程的显存之和判断，不受本机任务启动时的短暂误差影响。设这一条是因为外部程序刚启动时占用常会猛涨（3090 实测：占用不到 4 GiB 的卡，30 分钟内有 22% 又涨了 8 GiB 以上）。
+- **与别人同卡时，gtb 合计不超过 `ours`**：按该卡各租约 `max(预留, 实测)` 之和加新任务的需求计算，不分谁先来。超出时只是不再加任务，不终止已有任务。
+- 独占、多卡以及显存需求未知的任务不与外部进程共卡；也不为饥饿任务排空有外部进程的卡。
+- `status` 里有外部进程的卡，`sched_free_mib` 已按上述规则收窄，不能再加任务时为 0。排队原因有 `memory of others changed within 10 min`、`others hold 70% of the card, over 60%`、`beside others gtb holds up to 4915 MiB, 915 left`、`only one-card jobs with a known size run beside others` 和 `external use N MiB; only clean cards open now`。
+- 各卡的稳定起点记在策略的 `gpu_share_state`。两次轮询相隔超过 `steady_s` 的一半（至少 2 分钟）就重新计时；主机很忙时一轮可能要几分钟，间隔较短且占用没变仍算稳定。`gpu_cap_state.shared` 是当前与别人共用的卡数，`gpu_cap_days` 的 `shared` 按天累计共用的卡秒数。字段非法时停止开新卡。0.2.24 及更早的节点不认识 `gpu_cap_share`，回滚前先从 `local.json` 去掉它。
+
+0.2.21 起 `local.json` 还可写 `gpus_allowed`（`null` 表示全部卡，或卡号列表），在本机替换推送来的卡号集合，例如 `{"gpu_cap": 3, "gpus_allowed": null}` 表示任意 3 张、不固定卡号。推送来的值仍原样写进 `policy.json`、仍决定 policy hash，生效策略中另以 `pushed_gpus_allowed` 给出；controller 之后再推送也只改这个推送值，本地值继续生效。非法值同样按 `gpu_cap: 0` 加 `local_error` 处理，此时推送来的 `gpus_allowed` 照常生效。
 
 ### 9.2 项目档案 `.gpu-turbo.json`（仓库根）
 
@@ -577,7 +598,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 - 任务用空环境 exec 子进程，同时 supervisor 又被杀：遗留进程认不出来，任务记 lost、lease 释放。它占的显存仍体现在 `memory.free` 里，不会导致超排。
 - 同一台机器上另一个 unix 账号也跑 gpu-turbo：互相视为外部，授予窗口不协调。
 - supervisor 被杀后 run 的退出码拿不到（记 lost）。
-- 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）。
+- 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）；gtb 自己结束任务时先 `terminate_client` 再发信号，不再因取消波及他人（§8.5），但任务进程被 gtb 以外的人或 OOM killer 直接杀掉时仍可能波及。
 
 ## 附录 A：后端与包装层之间的契约
 
@@ -587,7 +608,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.19", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.25", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",

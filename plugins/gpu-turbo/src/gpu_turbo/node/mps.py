@@ -6,10 +6,11 @@ pipe directory alone: a control daemon that answers on its pipe is reused, anyth
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import time
 
-from .common import service_env
+from .common import atomic, read_json, service_env
 
 CONTROL = "nvidia-cuda-mps-control"
 SERVER = "nvidia-cuda-mps-server"
@@ -17,6 +18,11 @@ SERVER = "nvidia-cuda-mps-server"
 # daemon finds the server on its PATH, and a server it cannot exec dies before writing any log.
 SEARCH = ("/usr/sbin", "/usr/bin", "/usr/local/cuda/bin")
 PIPE_ENV = b"CUDA_MPS_PIPE_DIRECTORY="
+# Some drivers (550 on the UCloud 4090s) give each MPS server a small named region in /dev/shm; others
+# (580, 595) use an anonymous one. With /dev/shm full, such a server dies right after it starts and every
+# client fails with CUDA error 805 ("MPS client failed to connect").
+SHM = "/dev/shm"
+SHM_MIN_MIB = 64
 
 
 class Unavailable(Exception):
@@ -71,6 +77,71 @@ def send(home, p, uuid, command, timeout=10):
                           stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
 
+def ask(env, command, timeout):
+    """One command to a card's control daemon, addressed by a client's MPS variables. The control
+    program exits 0 even on errors ("Server 1 not found"): the answer is what it prints."""
+    return subprocess.run([control()], input=command + "\n", env=dict(service_env(), **env), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=timeout).stdout
+
+
+def numbers(text):
+    return [int(line) for line in text.splitlines() if line.strip().isdigit()]
+
+
+def pipe_env(env):
+    """The MPS variables of a run's launch environment, enough to reach its card's control daemon."""
+    return {k: env[k] for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY") if k in env}
+
+
+def dies_from(pid, sig):
+    """Whether `sig` ends the process outright: SIGKILL always, another signal unless the process catches
+    or ignores it. A process that catches SIGTERM can still finish its GPU work and exit normally."""
+    if sig == signal.SIGKILL:
+        return True
+    try:
+        fields = dict(line.split(":", 1) for line in Path("/proc/%d/status" % pid).read_text().splitlines()
+                      if ":" in line)
+        handled = int(fields["SigCgt"], 16) | int(fields["SigIgn"], 16)
+    except (OSError, KeyError, ValueError):
+        return False  # already gone
+    return not handled >> (sig - 1) & 1
+
+
+def terminate(env, pids, sig, timeout=10):
+    """End the GPU work of those `pids` that are MPS clients on this card, before a signal reaches them.
+
+    NVIDIA does not support killing an MPS client that still has GPU work in flight: the server can take
+    a fatal fault and end every client on the card. gtb hit this on 3090 and l40, where cancelling one job
+    took down other projects' jobs that had run for 10 hours. `terminate_client` ends one client's work
+    safely; its next CUDA call fails with cudaErrorMpsClientTerminated and it can then be signalled.
+    Failures are recorded, not raised: the signals follow either way. Returns a record for the run folder."""
+    record = dict(ts=time.time(), signal=int(sig), checked=len(pids), clients={}, terminated=[], failed={})
+    try:
+        for server in numbers(ask(env, "get_server_list", timeout)):
+            clients = numbers(ask(env, "get_client_list %d" % server, timeout))
+            record["clients"][str(server)] = len(clients)
+            for client in clients:
+                if client in pids:
+                    out = ask(env, "terminate_client %d %d" % (server, client), timeout)
+                    if out.split()[-1:] == ["0"]:
+                        record["terminated"].append(client)
+                    else:
+                        record["failed"][str(client)] = out.strip()[-200:]
+    except (OSError, subprocess.SubprocessError, Unavailable) as exc:
+        record["error"] = str(exc)[-200:]
+    return record
+
+
+def note(folder, record):
+    """Append a terminate() record to the run's terminate.json."""
+    path = Path(folder) / "terminate.json"
+    try:
+        records = read_json(path) if path.exists() else []
+    except (OSError, ValueError):
+        records = []
+    atomic(path, records + [record])
+
+
 def alive(home, p, uuid):
     if not (folder(home, p, uuid) / "pipe").is_dir():
         return False
@@ -80,12 +151,56 @@ def alive(home, p, uuid):
         return False
 
 
+def named_shm(home, p):
+    """Whether this host's MPS servers keep their region in /dev/shm, from the servers' own logs (the last
+    region each log records). Unknown counts as yes."""
+    seen = set()
+    for log in root(home, p).glob("*/log/server.log"):
+        try:
+            with open(log, "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                tail = f.read()
+        except OSError:
+            continue
+        named, anonymous = tail.rfind(b"Created named shared memory"), tail.rfind(b"Created anonymous shared memory")
+        if named >= 0 or anonymous >= 0:
+            seen.add(named > anonymous)
+    return seen != {False}
+
+
+def shm_problem(home, p):
+    """Why a new MPS server could not start here, or None."""
+    try:
+        st = os.statvfs(SHM)
+    except OSError:
+        return None
+    free = st.f_bavail * st.f_frsize // 2 ** 20
+    if free < int(os.environ.get("GPU_TURBO_SHM_MIN_MIB", SHM_MIN_MIB)) and named_shm(home, p):
+        return "%s has %d MiB free; this driver's MPS server needs room there (CUDA error 805)" % (SHM, free)
+    return None
+
+
+def serving(home, p, uuid):
+    """Whether the card's control daemon has a server up (a client then connects without a new one)."""
+    try:
+        return bool(numbers(send(home, p, uuid, "get_server_list").stdout))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def start(home, p, uuid):
-    """Make sure the card's control daemon is running; raise Unavailable if it cannot be."""
+    """Make sure the card's control daemon is running and a server can serve it; raise Unavailable if not."""
     if str(uuid).startswith("NPU-") or p.get("accelerator") == "npu":
         raise Unavailable("CUDA MPS is not supported on NPU")
     if alive(home, p, uuid):
+        if not serving(home, p, uuid):
+            problem = shm_problem(home, p)
+            if problem:
+                raise Unavailable(problem)
         return False
+    problem = shm_problem(home, p)
+    if problem:
+        raise Unavailable(problem)
     d = folder(home, p, uuid)
     pipe, log = d / "pipe", d / "log"
     if len(str(pipe / "control")) > 100:
