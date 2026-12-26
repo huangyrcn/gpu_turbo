@@ -11,7 +11,7 @@ from gpu_turbo.controller import local, output, remote, transport
 from gpu_turbo.controller.client import Client
 from gpu_turbo.node import daemon, mps, probe, store
 from gpu_turbo.node.common import HASH_OPTIONAL, VERSION, detect_backend, home_dir, policy, policy_hash, service_env
-from tests.hooks.test_agent_hooks import FakeApi, fixture, run as run_hook, with_command
+from tests.hooks.test_agent_hooks import fixture, run as run_hook, with_command
 from tests.kernel.test_npu_probe import (
     A3_4DIE_INFO, A3_4DIE_MAP, A3_CONTAINER_INFO, A3_CONTAINER_MAP_5COL,
     HEADER_ONLY_INFO, HEADER_ONLY_MAP,
@@ -478,8 +478,7 @@ class NpuNodeTests(unittest.TestCase):
         )])
         self.assertIn("ASCEND_RT_VISIBLE_DEVICES=0,1", waited_txt)
 
-    def test_agent_hooks_detect_npu_bypass(self):
-        aliases = ["3090", "ascend-a3"]
+    def test_retired_hooks_do_not_intercept_npu_commands(self):
         bypass = [
             "ssh ascend-a3 'npu-smi info'",
             "ssh -o BatchMode=yes ascend-a3 npu-smi info -m",
@@ -492,17 +491,10 @@ class NpuNodeTests(unittest.TestCase):
             "ssh ascend-a3 'ls /work'",
         ]
         for host, name in (("claude", "PreToolUse"), ("claude", "PreToolUse-codemode"), ("codex", "PreToolUse")):
-            for cmd in bypass:
-                with self.subTest(host=host, cmd=cmd):
-                    code, out, _ = run_hook(FakeApi(aliases=aliases), host, "PreToolUse",
-                                            with_command(host, fixture(host, name), cmd))
-                    self.assertEqual(code, 0)
-                    self.assertIn("gtb", json.loads(out)["hookSpecificOutput"]["additionalContext"])
-            for cmd in quiet:
+            for cmd in bypass + quiet:
                 with self.subTest(host=host, cmd=cmd):
                     self.assertEqual(
-                        run_hook(FakeApi(aliases=aliases), host, "PreToolUse",
-                                 with_command(host, fixture(host, name), cmd)),
+                        run_hook(host, "PreToolUse", with_command(host, fixture(host, name), cmd)),
                         (0, "", ""),
                     )
 

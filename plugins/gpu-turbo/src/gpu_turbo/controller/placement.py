@@ -82,7 +82,7 @@ def plan(client, specs, snapshots=None):
                 immediate.append(h)
         if not possible:
             if absent:
-                raise Failure("not deployed: gtb fleet deploy " + " ".join(absent))
+                raise Failure("not deployed, contact the node administrator: " + " ".join(absent))
             if unavailable:
                 raise Failure(", ".join(unavailable))
             raise Failure("no host can satisfy the request", 126)
@@ -129,9 +129,8 @@ def place(client, specs, ctx, sync=False):
     for h, jobs in batches.items():
         deps = {j["id"]: originals[j["id"]] for j in jobs if j["after"]}
         entries.append((h, client.enqueue(h, "submit", routing=dict(routes, variants=deps) if deps else None, jobs=jobs)))
-    for j in held:
-        client.hold(j)
-    items = [dict(id=j["id"], status="held") for j in held]
+    items = [dict(id=j["id"], status="held", request_id=client.hold(j)) for j in held]
+    request_ids = {j["id"]: entry[1]["request"]["req_id"] for h, entry in entries for j in batches[h]}
     with local.session(ctx["session"]) as s:
         locations = s.setdefault("job_hosts", {})
         for h, batch in batches.items():
@@ -166,7 +165,8 @@ def place(client, specs, ctx, sync=False):
             item["state"] = current.get(spec["id"], item.get("state", item["status"]))
     out = dict(jobs=[by_id[j["id"]] for j in specs if j["id"] in by_id], group=specs[0]["group"])
     if errors:
-        out["undelivered"] = [dict(id=j["id"], name=j["name"], state="undelivered") for j in specs if j["id"] not in by_id]
+        out["undelivered"] = [dict(id=j["id"], name=j["name"], state="undelivered", request_id=request_ids[j["id"]])
+                              for j in specs if j["id"] not in by_id]
         out["error"] = ", ".join(errors)
     return out
 

@@ -80,17 +80,25 @@ class Migration(ControllerFixture):
     def out(self, h, jid, dest, successor):
         return self.client.write(h, "migrate_out", id=jid, to=dest, successor=successor)["job"]
 
+    def migrate(self):
+        # Exercise the migration algorithm explicitly, outside a status refresh.
+        migration.migrate(self.client, self.client.snapshots(self.client.hosts))
+
     def test_m1_empty_destination_and_old_id(self):
         original = self.submit()
         self.t.sims["a"].external[0] = [22000]
         self.t.sims["b"].external[0] = [22000, 22000]
-        self.pump()
+        self.migrate()
         self.assertEqual(self.job("a", "old")["state"], "queued")
         self.t.now += 61
         self.t.sims["b"].external[0] = [0, 0]
         self.t.start_on.add("b")
         with local.session("s") as s:
             s["jobs"] = ["old"]
+        self.pump()
+        self.assertEqual(self.job("a", "old")["state"], "queued")
+        self.assertNotIn(("a", "migrate_out"), self.t.calls)
+        self.migrate()
         self.pump()
         moved, = self.client.read("a", "list", all=True)["jobs"]
         new = self.job("b", moved["successor"])
@@ -126,7 +134,12 @@ class Migration(ControllerFixture):
             self.t.offline.clear()
             local.save_cache(dict(local.cache(), ts=0))
             other.pump()
-        self.client.deliver(entry)
+            self.assertEqual(self.job("a", "old")["state"], "migrating")
+            self.assertEqual(self.t.calls.count(("b", "submit")), int(submitted))
+        self.assertEqual(self.client.pending(), [entry])
+        self.client.retry(entry[1]["request"]["req_id"])
+        self.assertEqual(self.job("a", "old")["state"], "migrating")
+        self.migrate()
         self.assertEqual(self.job("a", "old")["state"], "moved")
         for h, jobs, runs in (("a", ["old"], []), ("b", ["next"], ["next"])):
             with closing(self.t.db(h)) as db:
@@ -167,7 +180,7 @@ class Migration(ControllerFixture):
                 raise Unreachable("A confirmation delayed")
             return write(h, op, **args)
         with patch.object(self.client, "write", side_effect=race):
-            self.pump()
+            self.migrate()
         middle = self.job("b", "middle")
         current = middle["successor"]
         self.assertNotIn(current, ("old", "middle"))
@@ -175,6 +188,9 @@ class Migration(ControllerFixture):
         self.assertEqual(self.job("a", "old")["state"], "moved" if confirmed else "migrating")
         self.assertEqual(self.client.info("old")[1]["job"]["id"], current)
         self.pump()
+        self.assertEqual(self.job("a", "old")["state"], "moved" if confirmed else "migrating")
+        self.migrate()
+        self.assertEqual(self.job("a", "old")["state"], "moved")
         self.assertEqual(self.client.write("b", "submit", jobs=[spec])["jobs"][0]["status"], "duplicate")
         h, item = self.client.info("old")
         self.assertEqual((h, item["was"], item["job"]["id"], item["job"]["state"]), ("a", "old", current, "running"))
@@ -191,13 +207,13 @@ class Migration(ControllerFixture):
         self.submit("parent")
         self.submit("child", after=["parent"])
         self.t.now += 61
-        self.pump()
+        self.migrate()
         self.assertTrue(self.job("a", "parent")["pinned"])
         self.assertEqual(self.job("a", "parent")["state"], "queued")
         with closing(self.t.db("a")) as db, store.transaction(db, True):
             db.execute("UPDATE jobs SET state='succeeded' WHERE id='parent'")
             daemon.reconcile_queue(db, self.t.sims["a"].policy, self.t.now, store.jobs(db))
-        self.pump()
+        self.migrate()
         child = self.job("a", "child")
         self.assertEqual((child["pinned"], child["state"]), (True, "queued"))
         self.assertIsNone(self.out("a", "child", "b", "forbidden"))
@@ -205,17 +221,17 @@ class Migration(ControllerFixture):
     def test_m4_age_capacity_and_existing_grants(self):
         self.submit()
         self.t.now += 60
-        self.pump()
+        self.migrate()
         self.assertEqual(self.job("a", "old")["state"], "queued")
         self.t.now += 1
         self.t.sims["b"].external[0] = [22000, 22000]
-        self.pump()
+        self.migrate()
         self.assertEqual(self.job("a", "old")["state"], "queued")
         self.t.sims["b"].external[0] = [0, 0]
         self.submit("local", "b", res=dict(cpus=1, exclusive=True, gpus=[1, 2]), priority=20)
         for foreign in ([0, 22000], [0, 0]):
             self.t.sims["b"].external[0] = foreign
-            self.pump()
+            self.migrate()
             self.assertEqual(self.job("a", "old")["state"], "queued")
         self.client.write("b", "cancel", id="local")
         status = self.client.status
@@ -225,7 +241,7 @@ class Migration(ControllerFixture):
                 self.t.sims[h].external[0] = [22000, 22000]
             return snap
         with patch.object(self.client, "status", side_effect=fill_after_snapshot):
-            self.pump()
-        # One snapshot per host per pump: a target that fills after it is an accepted race,
+            self.migrate()
+        # One snapshot per host per migration pass: a target that fills after it is an accepted race,
         # the job queues there and is reconsidered after 60 s (DESIGN 8.4).
         self.assertEqual(self.job("a", "old")["state"], "moved")

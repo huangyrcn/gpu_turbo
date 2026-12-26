@@ -37,6 +37,57 @@ def installed():
     return dict(version=match[1].decode() if match else None, content_hash=digest)
 
 
+def daemon_generation():
+    """The daemon rewrites the PID under the same exclusive lock on each start."""
+    try:
+        with (STATE / "daemon.lock").open("rb") as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "%d:%s" % (os.fstat(guard.fileno()).st_mtime_ns, guard.read().strip().decode())
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def restart_marker(digest):
+    # Key by target so an interrupted replacement cannot erase an earlier
+    # unresolved restart for the package still on disk.
+    return CODE.parent / ("restart-" + digest)
+
+
+def sync_directory():
+    fd = os.open(str(CODE.parent), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def metadata():
+    info = installed()
+    generation = daemon_generation()
+    previous = None
+    if info["content_hash"]:
+        try:
+            previous = restart_marker(info["content_hash"]).read_text()
+        except FileNotFoundError:
+            pass
+    return dict(home=str(HOME), daemon=generation is not None, restart_pending=previous is not None,
+                restart_required=previous is not None and generation == previous, **info)
+
+
+def confirm_deploy(expected):
+    with (CODE.parent / "deploy.lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        info = metadata()
+        if info["content_hash"] != expected or not info["daemon"] or info["restart_required"]:
+            raise RuntimeError("node deployment not confirmed")
+        restart_marker(expected).unlink(missing_ok=True)
+        sync_directory()
+    return True
+
+
 def upload(version, expected, mode="explicit"):
     CODE.parent.mkdir(parents=True, exist_ok=True)
     with (CODE.parent / "deploy.lock").open("a") as guard:
@@ -56,7 +107,21 @@ def upload(version, expected, mode="explicit"):
                 f.seek(0)
                 if hashlib.sha256(f.read()).hexdigest() != expected:
                     raise ValueError("uploaded archive hash mismatch")
+                generation = daemon_generation()
+                if generation is not None:
+                    # Persist before replacing the archive. SSH may disconnect
+                    # after either rename, including before upload returns.
+                    with tempfile.NamedTemporaryFile(mode="w", dir=str(CODE.parent), delete=False) as marker:
+                        try:
+                            marker.write(generation)
+                            marker.flush()
+                            os.fsync(marker.fileno())
+                            os.replace(marker.name, restart_marker(expected))
+                            sync_directory()
+                        finally:
+                            Path(marker.name).unlink(missing_ok=True)
                 os.replace(f.name, CODE)
+                sync_directory()
             finally:
                 Path(f.name).unlink(missing_ok=True)
         return True
@@ -225,11 +290,13 @@ def doctor():
 def main():
     op = sys.argv[1]
     if op == "meta":
-        return dict(home=str(HOME), **installed())
+        return metadata()
     if op == "probe":
         return raw(*sys.argv[2:])
     if op == "upload":
         return upload(*sys.argv[2:])
+    if op == "confirm_deploy":
+        return confirm_deploy(*sys.argv[2:])
     if op == "cron":
         return cron(sys.argv[2])
     if op == "doctor":

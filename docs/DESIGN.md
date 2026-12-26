@@ -1,11 +1,22 @@
-# gpu-turbo 设计稿 v0.3.7
+# GPU Turbo 0.3.0 设计
 
-> 状态：已合并两轮对抗评审（Astra + Opus）。§4–§7 已冻结。标识符、命令、JSON 字段一律英文；其余中文。
-> 本文是实现契约：CLI、退出码、事件、环境变量、RPC、目录归属以这里为准。
+> 本文说明此版本的行为。实际部署版本、权限和可用资源以目标节点为准。安装客户端不会升级节点。操作入口见 [README](../README.md)，各平台接入见 [PLATFORMS](PLATFORMS.md)。
 
-## 0. 一句话
+## 0. 从哪里开始
 
-宿主机权威（host-authoritative）的轻量 GPU/CPU 调度器，外加 Claude Code / Codex / Antigravity 的薄包装。agent 只声明“要什么资源、跑什么命令”，调度器负责选机选卡、共卡、挤卡、排队、启动、记账、回收、通知，并且**主动**把空闲算力推给 agent。
+计算节点负责排队、资源授予、运行与记账。工作站通过 SSH 查询或提交实验。管理员显式维护节点程序和策略。
+
+| 要解决的问题 | 入口 | 影响范围 |
+|---|---|---|
+| 当前工作站的命令会做什么 | `gtb capabilities --json` | 只读本机程序能力，无需配置节点 |
+| 离线查看最近一次观测 | `gtb status --cached --json` | 只用本机缓存，不联系节点。用采样时间判断是否过期 |
+| 任务为什么排队 | `gtb why ID` | 查询已有任务，另取当前资源样本 |
+| 上次投递是否得到确认 | `gtb pending [--project PROJECT]` | 只列本机记录。核对请求号、目标和涉及的全部作业 |
+| 确需重发或推进本地依赖 | `gtb retry REQUEST` | 仅处理指定原请求。数组的一次请求可能包含多个作业 |
+| 刷新本机缓存 | `gtb pump` | 读取状态和事件。不会补投、搬迁、部署或回写策略 |
+| 维护节点 | `gtb install --admin` 另装 `gtb-admin` | 仅供有管理权限的人操作，命令及作用见 §10 |
+
+0.3.0 的普通查询允许更新工作站的快照、游标和会话记录。查询不会在计算节点启动服务、提交任务、改策略或更新程序。**旧客户端仍按旧逻辑工作**，排查时先确认命令实际指向的版本。
 
 ## 1. 目标与非目标
 
@@ -17,41 +28,35 @@
 | P4 | 不知道谁在用哪张卡、用了多少 | 没有账本 | 每卡租户表 + 租约账本（记卡） |
 | P5 | 共享机器上有别人的进程 | 不受控 | 只观测、绝不触碰；按驱动实报的可用显存加余量挤卡 |
 
-非目标（v1 不做）：抢占或驱逐正在跑的任务；显存硬隔离（例外：开启 MPS 的主机上，声明了 `--vram` 的单卡任务由 MPS 按预留封顶，见 §8.5）；代码快照；多 unix 账号之间的协调（每台机器只有一个账号用 gpu-turbo，其他账号一律视为外部）；Web UI；把 Mac 当计算节点；接管（adopt）非 gtb 起的进程。
+GTB 不抢占、驱逐其他用户的任务，不做源码快照，也不协调不同 Unix 账号的队列。显存按租约记账，仅开启 `mps_mem_limit` 且满足 §8.5 条件时由 MPS 限制单个客户端的用量。
 
 ## 2. 利用率驱动（P2，一等目标）
 
-原则：**并行度、选机、选卡的决定权不在 agent 手里**。agent 只负责把所有能独立跑的活一次交出来，其余由调度器决定并主动催促。
+调用方选择可用主机、提出资源需求和依赖，控制端根据快照选择初始目标，节点按实况授予资源。
 
-1. **批量与依赖**：`gtb submit` 支持 `--array`、`-f jobs.jsonl`、`--after <job>`。整条流水线（训练 → 评测）和整个 sweep 一次入队，后继任务在前驱成功后自动解锁，不需要 agent 回来接力。
+1. **批量与依赖**。`gtb submit` 支持 `--array`、`-f jobs.jsonl`、`--after`。节点已接收的同机依赖自动推进。仅保存在工作站的 `held` 请求要显式推进（§9.3）。
 2. **并行度由调度器定**：`--gpus 1-4` 表示“给多少用多少”，授予时取当下能给的最大值，实际卡数经环境变量下发。
-3. **跨机自动落位 + 搬迁**：项目档案（§9.2）让任务成为 floating。提交时 controller 在各机快照上用同一份 kernel 模拟分发；之后别的机器先空出来就搬过去（§8.4）。
+3. **选择主机**。控制端在可选机器的快照上模拟分发。排队后其他节点空闲不触发搬迁（§8.4）。
 4. **默认共卡；不知道多大就先占后让**：声明了 `--vram` 按声明记账；没声明的先用画像，没有画像就拿走一张卡当时的全部可用显存，稳定后把预留缩到实测峰值附近（§6.4）。
 5. **授予即启动**：batch 任务自带命令，卡空出来直接起。只有 reserve 需要 agent 认领，认领有 TTL。
-6. **主动推送**（§10.2）：每条 gtb 输出的末尾带一行“你的项目现在还能用的空槽”；会话级 `gtb wait` 在“任务结束 / 预留获批 / 出现本项目可用空槽”时返回并唤醒 agent；Stop hook 在本会话用过 gtb 且有空槽时拦一次，要求把剩余工作交完或明确说没有了。推送里带 `blocked_reason`（例如“空的是 24G，你排队的任务要 40G”），促使 agent 调整任务形态；也带“尚未建档的空闲机器”。
+6. **空槽和事件**。通过 `gtb capacity` 查看可用资源，通过 `gtb wait` 和 `gtb events` 等待、读取事件。宿主不会因安装本版而注册钩子。
 7. **占而不用自动回收**：§6.6。
 8. **公平但不留空**：同优先级内按项目轮转，工作守恒（§7.1）。
 9. **账本暴露浪费**：`gtb report` 给出“队列为空时的空闲 GPU 小时”“预留显存 vs 峰值显存”，任务结束事件带 `reserved / peak` 和下次该填的 `--vram`。
 
 ## 3. 架构
 
-```
- Mac（无权威状态）                         每台服务器（权威）
-┌───────────────────────────┐   ssh    ┌────────────────────────────────────────┐
-│ gtb CLI  ── controller    │ ───────► │ node rpc   （每次请求一个短进程）        │
-│   · 落位规划（复用 kernel）│  JSON    │    │ SQLite (WAL)                       │
-│   · pump：补投、搬迁、缓存 │ stdin/   │ node daemon（常驻，每机唯一，flock）     │
-│   · deploy / fleet 配置   │ stdout   │    · probe → reconcile → schedule 循环  │
-│ 各 agent 的薄包装          │          │ supervisor（每个 run 一个）              │
-└───────────────────────────┘          └────────────────────────────────────────┘
-```
+| 组件 | 负责的状态与操作 |
+|---|---|
+| `kernel/` | 纯函数，计算可用量、选卡顺序和调度结果。控制端用于模拟，节点作最终决定 |
+| `controller/` | 通过 SSH 查询和投递，保留本机请求、事件游标、任务位置和快照 |
+| `node/query.py` | 读取已运行节点的状态。兼容旧节点的路径见 §8.3 |
+| `node/rpc.py` | 节点的请求入口。实验写操作与管理操作分别校验 |
+| `node/daemon.py` | 每台节点由唯一调度进程持锁，循环探测、核账、授予资源。SQLite 保存权威记录 |
+| `node/supervisor.py` | 每次运行由单独的监督进程管理，写启动和退出记录 |
+| `controller/admin.py` | 管理员单独调用的部署、策略与服务维护命令 |
 
-宿主机权威的理由：3090 / l40 / 4090x4 上有不经调度器起的进程，真实状态只在宿主机上；Mac 睡眠时队列必须照常推进；任意有 ssh 权限的机器都能当 controller，彼此不需要协调。
-
-- **kernel**：纯函数，无 IO。数据模型、可用量、选卡、排序、状态机。daemon 与 controller 共用。
-- **node**：`rpc` / `daemon` / `supervise` / `ensure` 四个入口。Python 3.8+ 纯标准库，打成单文件 `gpu_turbo.pyz`。
-- **controller**：CLI、ssh 传输、部署、fleet 配置、项目档案、落位规划、pump、会话状态。
-- **薄包装**：skill 文本 + 各平台支持的 hook。
+工作站离线时，节点已接收的任务仍可运行。各工作站不共享待发目录，更换工作站前要核对原端请求和节点回执。
 
 ## 4. 硬不变量（每条都要有测试）
 
@@ -61,13 +66,13 @@
   `memory.free` 取驱动实报值（不是 total − used，驱动自己还保留几百 MiB）；容量每卡实时读，不按型号写死。
 - **I3 只会多算**：归不到 lease 的显存都已经体现在 `memory.free` 里，同时该 lease 的 `observed` 记 0，预留全额再扣一次。探测顺序固定为“进程 → 整卡 → 进程”，每个进程的 `observed` 取前后两次读数的较小值：进程在两次读数之间无论是增长还是释放，都不会让可用量被高估。
 - **I4 绝不碰不是自己起的进程**：supervisor 只向**自己的直接子进程**发信号（它是 subreaper，孤儿子孙会过继给它，逐轮收割）。supervisor 已死时，只在用户显式 cancel 时处理遗留进程，由 daemon 执行（daemon 唯一会发信号的路径）：经 pidfd 打开 → 核对 environ 中本次 run 的 nonce → `pidfd_send_signal`；拿不到 pidfd 就只报告不杀。rpc 进程从不发信号。同 uid 不等于归属（`ucloud`、`me` 是多人共用账号）。
-- **I5 主机策略**：`gpus_allowed` 之外的卡永不授予（l40 的 GPU3）；干净卡至少留 `reserve_empty` 张，只有任务等待超过 `reserve_patience_s` 才可动用（3090 的 2 张）；优先级不能绕过保留；大文件目录用主机策略给出的 `scratch`（4090x4 只用 `/dev/shm`）。宿主机本地的 `local.json` 可以再限制同时持有 gtb 租约的卡数（可随空卡数在设定范围内增减），或替换推送来的 `gpus_allowed`（见 §主机策略末段）。
-- **I6 写操作幂等**：每个写 RPC 带客户端生成的 `req_id`，宿主机按 `req_id` 去重并重放原结果。任务 id、run id 由客户端生成。首次投递前把完整请求（含 `req_id` 与目标机器）写进本地 outbox，确认后删除；重试只发往同一台机器。宿主机上 id 已存在的 submit 一律是 duplicate。
+- **I5 主机策略**。卡号范围、卡数、保留空卡和共卡限制由节点生效策略决定（§9.1）。优先级不能绕过限制。大文件目录用主机策略指定的 `scratch`。
+- **I6 写操作幂等**。每个写请求携带 `req_id`，同一节点在回执保留期内按该编号重放原结果。已存在的作业编号仍会触发 `duplicate`。各节点独立去重，两端分别新建同名作业会获得不同编号。可重试的操作及边界见 §9.3。
 - **I7 lease 一定会结束**：run 的进程全部消失、显式释放、认领超时三者之一。supervisor 死了而进程还在 → orphaned，继续记账直到进程消失。
 - **I8 任务不丢**：被接受的任务要么处于可见的非终态，要么进入终态；事件至少投递一次。
 - **I9 有序**：排序键见 §7.1。任务因缺 GPU 放不下、而同一轮里排在它后面的**占 GPU 的**任务却被授予，称为“被越过”（纯 CPU 任务的授予不算）；从首次被越过起超过 `starvation_after_s` 仍未启动的任务成为饥饿任务：排在同优先级所有任务之前，并独占它的排空卡，其他任何任务不得落在这些卡上。每台机器同一时刻至多一个饥饿任务（最早入队者）。饥饿任务需要的 CPU 与内存同样受保护：排在它后面的任务不得把可用 CPU / 内存压到它的需求以下。大小相同的积压任务彼此不构成越过，不会因为等得久而变成饥饿任务。
 - **I10 崩溃安全**：daemon 在任意点崩溃，重启后经 reconcile 恢复一致。一个 run 的命令最多被执行一次：supervisor 拿到 `run.lock` 后先确认 `started.json` 与 `exit.json` 都不存在（否则直接退出），再原子写 `started.json`，然后 exec；有 `started.json` 就永不补起。
-- **I11 搬迁只前滚、每跳换新 id**：迁出方记下目标机器和后继 id 后不回滚；任何 controller 看到 `migrating` 只做一件事——用记录的后继 id 向记录的目标幂等补交，然后确认（§8.4）。没有任何机器会被要求接受一个它见过的 id。
+- **I11 保留既有迁移链**。每次迁移使用新的后继编号。查询可沿既有记录定位作业，不发起或代为完成迁移（§8.4）。
 
 ## 5. 数据模型
 
@@ -123,6 +128,8 @@ oom 且可重试 ──► queued（新 run，保留 enqueued_at）
 reserve：queued ──grant──► granted ⇄ running（每次 exec 一个 run）──► released | expired
 ```
 
+节点端的 `held` 已有目标和前驱记录。工作站也用 `held` 表示尚未选定目标的待发请求。两者的接续方法见 §9.3。
+
 ### 5.3 Run 与 Lease
 
 - **run** = 一次命令执行（batch 的每次尝试、reserve 的每次 exec）：`(run_id, job_id, n, command, nonce, state, started_at, ended_at, exit_code, reason)`。
@@ -177,7 +184,7 @@ SQLite 表：`meta`、`requests`（req_id 去重，保留 24 h）、`jobs`、`ru
 父组用量已含子组。以下各项分别跨层取最小值，换算成 MiB 向下取整。
 
 - 总额度 `cgroup_limit_mib` 取 C，约束任务承诺总量。
-- 即时余量 `cgroup_free_mib` 取 `C − memory.current`。文件缓存也占用这部分额度。
+- 即时余量 `cgroup_free_mib` 为 `C − max(0, memory.current − 可回收缓存)`。本版节点按 `max(0, active_file + inactive_file − file_dirty − file_writeback)` 估算干净文件缓存，数据缺失时不扣。`cgroup_room_detail` 记录最紧一层的名称、上限、当前用量和扣除量。旧版 0.2.25 节点直接扣除全部 `memory.current`，单独更新客户端不会改变这项计算。
 - `cgroup_growth_mib` 取 `C − anon − shmem`，包含同组其他进程对匿名内存和共享内存的占用。再减去所有活跃任务尚未用到的申请量，给后期增长留出空间。两项用量来自 `memory.stat`，缺项时用 `memory.current` 代替两者之和。
 
 没有读到有限额度时沿用整机和策略检查。后期增长按估值预留，文件缓存未必可及时回收。进程超出申请、其他负载增长或任务迁入另一控制组仍可能导致内存压力。
@@ -261,7 +268,7 @@ pass(now):
 | 未声明显存且无画像 | clean → `free >= 0.5 × total` 的 own / ext 卡 → 保留的 clean |
 | OOM 重试 | 同普通，但跳过 ext |
 
-“保留名额之外”：取走后剩余 clean 卡数 >= `reserve_empty`。保留卡的耐心值从任务到达本机的时间算起（搬迁来的任务不能立刻动用保留卡）。卡多时铺开（两个重计算任务挤一张卡各跑一半速度），卡紧时合卡；3090 上“优先留 2 张空卡，必要时挤一挤”即 ext 排在保留卡之前。
+保留量和加卡规则以 §9.1 为准。没有动态加卡策略时，取卡后剩余干净卡数达到 `reserve_empty` 才算未动用保留卡。等待时间从任务到达本机算起。配置了 `gpu_cap_share` 时还要满足外部占用稳定、显存预算和任务类型限制。
 
 ### 7.4 CPU
 
@@ -283,9 +290,9 @@ RSS 按可归属的进程相加，共享页可能多计，未携带运行标记�
 
 ### 8.1 daemon
 
-- 常驻。任何 rpc 发现 `daemon.lock` 没被持有就拉起一个（双 fork + setsid）；`node ensure` 做同样的事，供 cron 调用（`gtb fleet deploy` 默认安装带 `# gpu-turbo` 标记的 `@reboot` 与 `*/5` 两行 crontab，`--no-autostart` 跳过，`gtb fleet autostart off` 移除；这样 Mac 离线时 daemon 被误杀或机器重启后队列仍能恢复）。
-- tick：有 queued / starting 任务时 2 s，否则（含只有 held 任务时）15 s；rpc 写入后 touch `wake`，daemon 在 0.2 s 内醒来。
-- 升级：controller 部署新 pyz 后发 `shutdown`，daemon 跑完当前轮退出，下一次 rpc 拉起新版本。supervisor 只通过 run 目录里的文件与 daemon 交互，文件格式稳定，新旧版本可以共存。
+- **启动**。调度进程持有 `daemon.lock`。查询发现服务离线即报告。0.3.0 节点的普通写请求也不会拉起离线服务。显式启动和可选的定时保活见 §10。
+- **调度周期**。有 `queued` 或 `starting` 时默认 2 秒，否则默认 15 秒。写请求提交后更新 `wake`，调度进程每约 0.2 秒检查一次。
+- **升级**。管理员显式部署新程序后，旧调度进程在当前轮结束时退出，再启动新版本。正在运行的 supervisor 继续通过运行目录中的文件与调度进程交互。
 - reconcile 对每个 starting / running 的 run：
   - `run.lock` 被持有 → 存活（有 `started.json` 则置 running）。
   - 锁空闲、有 `exit.json` → 收尾。
@@ -313,23 +320,21 @@ OMP_NUM_THREADS / MKL_NUM_THREADS / OPENBLAS_NUM_THREADS / NUMEXPR_NUM_THREADS  
 GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5）
 ```
 
-走 MPS 的 run 另有：`CUDA_VISIBLE_DEVICES=<GPU UUID>`（MPS server 只看得见自己那张卡，物理编号在客户端解析不到；`GPU_TURBO_GPUS` 仍是 nvidia-smi 编号）、`CUDA_MPS_PIPE_DIRECTORY`、`CUDA_MPS_LOG_DIRECTORY`，声明了 `--vram` 时还有 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<预留>M`。
+使用 MPS 时，`CUDA_VISIBLE_DEVICES` 为 GPU UUID，`GPU_TURBO_GPUS` 保留物理卡号。另有 `CUDA_MPS_PIPE_DIRECTORY` 和 `CUDA_MPS_LOG_DIRECTORY`。仅在启用 MPS 显存限制且已声明额度时设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`。
 
-### 8.3 rpc
+### 8.3 请求与兼容性
 
-启动标记与当前系统一致时，读请求直接使用 SQLite WAL 中已提交的数据。首次初始化或重启恢复才需要在写事务内再次核对启动标记。并发的 `watch` 无需排在调度写事务之后。
-
-`ssh <alias> python3 ~/.local/share/gpu-turbo/gpu_turbo.pyz node rpc` 从标准输入读取一个请求，向标准输出写一个响应。下方依次示意查询请求、成功响应和协议版本错误响应。
+协议 `v=1` 用标准输入传入单个 JSON 请求，标准输出返回一个 JSON 对象。下例依次为查询请求、成功响应和协议错误响应。
 
 ```jsonl
-{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.2.25"}}
+{"v": 1, "op": "events", "args": {"cursor": 40}, "client": {"version": "0.3.0"}}
 {"ok": true, "result": {"events": [], "cursor": 40}}
 {"ok": false, "error": {"code": "version_mismatch", "message": "…"}}
 ```
 
 | op | 作用 |
 |---|---|
-| `hello` | 版本、策略哈希、daemon 是否存活 |
+| `hello` | 版本、程序内容哈希、策略哈希、服务状态、协议号。新节点还返回 `capabilities` |
 | `status` | 完整快照（足够喂给 kernel 做模拟）+ 租户 + 队列；快照超过 5 s 就现场探测 |
 | `submit` | 一批 job spec；逐个返回 accepted / duplicate / rejected(原因)。id 已存在即 duplicate。带 `after` 的任务：前驱必须在本机且不是 migrating / moved（否则 rejected，并返回前驱去向），同一事务里把前驱标为 pinned（不可搬迁） |
 | `list` / `info` | 查询；moved 的任务返回去向 |
@@ -340,30 +345,37 @@ GPU_TURBO_MPS=0|1                 # 本次是否走主机的每卡 MPS（§8.5�
 | `events` | 游标之后的事件，按 session / project 过滤 |
 | `logs` | 按字节 offset 读取。首段支持 `tail` 指定末尾行数，节点从文件尾按 64 KiB 分块定位，后续按返回的绝对 offset 续读。旧节点忽略该字段时由客户端截取 |
 | `migrate_out` / `migrate_done` | §8.4 |
-| `set_policy` / `shutdown` / `report` | 策略、升级、账本聚合 |
+| `report` | 只读汇总资源账本 |
+| `set_policy` / `shutdown` | 0.3.0 节点只在 `node admin` 入口接受。经普通 `node rpc` 调用会返回 `forbidden` |
 
 同一控制目录下的等待进程按主机和配置分组，在 `watch/` 发布持锁的临时等待条件。每组同时只有一个进程调用 `watch`。就绪时各等待者按自己的任务或游标读取详情，迁移和退出码仍以节点为准。进程退出会释放文件锁，后续等待者可清理失效条件并接手。没有额外守护进程。
 
 同一控制端同一目标的 SSH 及 rsync 共用文件锁限流，备用别名不增加额度。最多 2 条长轮询、4 条普通读通道和 2 条额外控制通道。写请求和元数据查询也可使用空闲读通道。等锁用时计入 SSH 调用的超时预算。新版本使用单独的复用套接字，升级时旧等待者可按原协议结束。
 
-版本规则：只升不降。`hello` 返回宿主机 pyz 的版本与内容哈希；客户端版本**严格高于**宿主机 → 自动部署（上传后先校验哈希再原子替换）并 `shutdown` 旧 daemon 后重试一次；版本相同而哈希不同 → 不自动部署，只在 `fleet doctor` / `status` 里提示，由显式的 `gtb fleet deploy` 覆盖；内容哈希只覆盖在宿主机上运行的代码（`kernel/`、`node/`、包入口），controller、CLI 文案与包装层的改动不影响它（否则插件缓存副本与仓库检出副本会互相覆盖、反复重启 daemon）；客户端版本低于宿主机且协议号 `v` 不同 → 报错“请升级 gtb”，不覆盖。版本按数字段比较。策略哈希不一致 → 推策略后重试一次。
+**只读适配器。** `controller/transport.py` 通过 SSH 发送固定的 `node/query.py`，由远端 `python3 -IBS -c` 导入已安装的节点包。适配器只允许 `hello`、`status`、`list`、`info`、`events`、`logs`、`report`、`wait`、`watch`。0.2.25 也使用此路径，失败时不会改用会启动服务的旧入口。0.3.0 节点的普通 RPC 收到查询时同样走只读处理。
 
-### 8.4 跨机搬迁（只前滚，每跳换新 id）
+适配器检查既有服务锁、数据库和 WAL 辅助文件，使用 SQLite `mode=ro` 与 `query_only` 读取已提交数据，核对数据库格式与系统启动标记。离线、初始化未完成、需要恢复或格式不符时返回错误。查询不初始化数据库、不执行重启恢复、不触碰 `wake`。普通查询不附带策略哈希，显式传入时仍会校验。
 
-对 queued、未 pinned 的 floating 任务 j（在 A），若可选机器 B 现在就能起它（在本次 pump 取到的 B 的快照上用 kernel 模拟——每台机器每次 pump 只取一次快照，同一次 pump 里先前的搬迁决定计入后续模拟；快照之后 B 被别人占满属于可接受的竞态：任务在 B 排队，满 60 s 后重新评估，且 B 的队列里没有排在它前面、会用到同一批卡的任务），且 j 入队本机已超过 60 s：
+**写操作。** `hello` 的能力列表包括 `readonly`、`node_policy`、`admin`。0.3.0 及以上且声明 `node_policy` 的节点决定策略，新建实验写请求不附带本地策略哈希。部署和策略应用必须分别操作。版本不符时不会自动安装，同版内容哈希不同只提示联系管理员。哈希覆盖节点包中的内核、节点模块和入口。
+
+**旧节点。** 0.2.25 的实验写请求沿用其支持的协议字段，`version` 为 `0.2.25`，`build_version` 记录客户端真实版本。仍用原策略哈希校验。若仅 `mem_limit_mib` 变化，客户端可按节点当前上限重新校验原请求。其他差异持续存在则报错，不向节点推策略。旧节点处理普通写操作时仍可能拉起调度进程。新客户端的管理入口需节点支持，不能假定旧版支持同样的管理命令。
+
+### 8.4 既有跨机迁移记录
+
+0.3.0 的普通 CLI 不再自动发起或续办迁移。旧记录可能处于 `migrating` 或 `moved`，下列协议说明保留字段的含义，供核查历史记录和测试迁移算法使用。
 
 1. `A.migrate_out(j, to=B, successor=j2)`：以 `state='queued'` 为条件 → `migrating`，记录 `to=B` 与后继 id `j2`（controller 新生成），返回完整 spec。
 2. `B.submit(spec, id=j2, prev=j)`：幂等；保留 `enqueued_at`、group、array_index、优先级。
 3. `A.migrate_done(j)` → `moved(to=B, successor=j2)`。
 
-恢复：任何 controller 的 pump 看到 A 上的 `migrating`，就用记录的 `j2` 和 `B` 执行第 2、3 步；B 不可达就保持 `migrating`。没有回滚路径。`info` / `wait` 遇到 `moved` 沿后继链跟到当前所在机器；展示时写作 `j2 (was j)`。
+`info` 和 `wait` 可沿已知后继查找目标任务。未确认的 `migrating` 仍需原负责人核实两端记录。刷新缓存不会替另一台工作站完成迁移，也不能据此判断目标未收到请求。
 
 ### 8.5 每卡 MPS（主机策略 `mps`，默认开）
 
 gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运行的，小 kernel 的任务互相等。CUDA MPS 让同一张卡上的多个进程真正并发，还能给每个客户端设显存上限。0.2.13 起默认开启（不想要的主机设 `mps: false`），宿主机 daemon 给每张需要的卡起一个属于本账号的 MPS control daemon，单卡任务都接进去。
 
 - **谁走 MPS**：主机 `mps: true`，且任务是单卡、非 `--exclusive`、没有 `--no-mps`。多卡任务不走（一个 MPS server 跨多卡、NCCL / CUDA IPC 在 MPS 下的行为尚未验证），`--exclusive` 整卡独占也不需要。CPU 任务不涉及。
-- **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`fleet uninstall` 会让它们全部 `quit`。
+- **起停**：派发时如果这张卡的 control daemon 没在应答，就在 `<mps_dir>/<UUID 前 8 位>/{pipe,log}` 下用 `nvidia-cuda-mps-control -d` 起一个（`CUDA_VISIBLE_DEVICES=<UUID>`，环境同 daemon 的服务环境，不带任务的 nonce）。它的 `PATH` 补上 control 所在目录和 `/usr/sbin`、`/usr/bin`、`/usr/local/cuda/bin`：control daemon 按 `PATH` 找 `nvidia-cuda-mps-server`，Debian 把它装在普通用户 `PATH` 之外的 `/usr/sbin`，找不到时 server 一起就以 1 退出、不留日志，所有客户端报 CUDA error 805。卡上没有未结束的 MPS run 满 `mps_idle_stop_s`（默认 600 s）后发 `quit`；`quit` 会等残留客户端退出。主机关掉 `mps` 后，空闲的 control daemon 在下一轮停掉。control daemon 独立于 daemon 存活：daemon 升级、重启后按 pipe 目录收养已在跑的那个，不重起；`gtb-admin uninstall HOST` 会让它们全部 `quit`。
 - **起不来就不用**：找不到 `nvidia-cuda-mps-control` 或 `nvidia-cuda-mps-server`、启动失败或 5 s 内不应答，或者（0.2.23）这张卡需要新起 MPS server、本机驱动把 server 的共享内存放在 `/dev/shm`、而 `/dev/shm` 余量不足 64 MiB → 这次 run 改回普通方式启动（去掉 MPS 变量，`CUDA_VISIBLE_DEVICES` 换回物理编号，`GPU_TURBO_MPS=0`），并发一条 `mps.unavailable` 事件（含原因）。已经写出 `launch.json` 的 run（重新拉起 supervisor 的情形）不改启动方式。`/dev/shm` 一条的来历：UCloud 4090 的 550 驱动给每个 MPS server 在 `/dev/shm` 建一个 4 KiB 的命名区域，`/dev/shm` 写满时 server 刚起就退出，control daemon 反复重起，客户端一律报 CUDA error 805（12-14 4090x4 实测）；580、595 驱动用匿名共享内存，不受影响。驱动用哪种，从各卡 `server.log` 最后记下的那种区域判断，查不到时按命名区域处理；卡上已有 server 在服务时，新客户端直接接入，不检查。
 - **显存上限。** 主机开启 `mps_mem_limit`（默认 false）、且任务填写了 `--vram` 或 `--fixed-vram` 时，GTB 设置 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<reserved_mib>M`，客户端超出即 CUDA OOM（按 §6.5 处理）。上限包括客户端自己的 CUDA context（实测约 200–500 MiB），与 nvidia-smi 按进程记的口径一致。MPS 上限在启动时定下，后续调度预留变化只影响共卡记账。
 - **前提**：卡的 compute mode 是 Default（不是 Exclusive Process）；同一张卡上本账号以外的进程、别人的 MPS 不受影响，实测可以共存。
@@ -403,9 +415,13 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 }
 ```
 
-`gtb fleet init` 生成这份默认值。`clean_threshold_mib` 按机器设：l40 每张卡常驻别人约 1 GiB 的空闲 Jupyter 上下文，所以放宽到 1536；其他机器上 1.4 GiB 的进程是真在用，不能算干净。主机策略随部署推到宿主机（`policy.json`），daemon 自给自足。`mem_limit_mib`（默认 null）给本机 gtb 任务的内存总量设软上限：按 §6.3 的 `managed_mib` 记账，超过上限的任务排队并给出原因；它只限制排布，不杀进程。每卡 MPS 的四个字段（`mps`、`mps_idle_stop_s`、`mps_mem_limit`、`mps_dir`）见 §8.5；开启 `mps` 的主机上 `gtb fleet doctor` 还检查能否找到 `nvidia-cuda-mps-control` 和 `nvidia-cuda-mps-server`。这四个字段取默认值时不计入 policy hash，所以 0.2.11 的 controller 仍能与保持默认值的新宿主机配合（MPS 照常开启）；要把某台主机设成非默认值（如 `mps: false`），controller 须是 0.2.12 及以上。
+`gtb fleet init` 在缺少配置时生成本机示例。使用前核对主机、SSH 别名、标签和路径。示例中的策略值只供说明，实际生效值见节点 `status.policy`。修改 `fleet.json` 或部署新包都不会覆盖节点策略。管理员可用 §10 中的命令比较并显式应用配置。
 
-宿主机本地限制（0.2.20 起）：`~/.local/state/gpu-turbo/local.json` 可写 `{"gpu_cap": 6, "gpu_cap_prefer": [4, 5]}`。`gpu_cap` 是同时持有 gtb 租约的卡数上限，卡号不固定：未到上限时只开干净卡，不挤到有外部进程的卡上；同一轮里的多卡任务、范围请求和饥饿腾卡都计入。超过上限时（例如刚写入上限），先按 `gpu_cap_prefer` 的顺序、再按卡号保留卡，其余持有租约的卡不再授予，任务自然结束后退出。排队原因写明 `N-card cap reached` 或 `over the N-card cap, draining`，`status` 中这些卡标 `capped` 且 `allowed` 为 false。这两个字段不写进 `policy.json`、不计入 policy hash，任何 controller 推送策略都不会改动它们，所以主机所有者可以单方面设定；daemon 每轮重读，改动几秒内生效。文件无法解析或字段非法时按 `gpu_cap: 0` 处理并在策略中给出 `local_error`，即停止开新卡而不是放开上限；删除文件即取消上限。用临时文件加 `mv` 原子替换。
+`mem_limit_mib` 默认 `null`。设置后按 §6.3 的 `managed_mib` 检查软上限，额度不足时留在队列，不结束在跑的任务。MPS 配置见 §8.5。`gtb fleet doctor` 检查连通性、协议、服务、探测工具和策略兼容性，不安装程序或修复配置。
+
+节点管理员可在 `~/.local/state/gpu-turbo/local.json` 设置本机限制。例如 `{"gpu_cap": 6, "gpu_cap_prefer": [4, 5]}`。`gpu_cap` 限制同时持有租约的卡数，多卡任务、范围请求和饥饿腾卡都计入。超过上限时按 `gpu_cap_prefer` 的顺序、再按卡号决定保留哪些卡，其余卡不再授予新任务，等待现有任务结束。排队原因可见 `N-card cap reached` 或 `over the N-card cap, draining`。这些卡在 `status` 中标为 `capped`，`allowed` 为 false。
+
+调度进程每轮重读 `local.json`。这些限制不参与控制端策略哈希，管理员应用 `policy.json` 不会覆盖本机限制。非法配置会令 `gpu_cap` 为 0，策略中给出 `local_error`。
 
 0.2.24 起可在 `gpu_cap` 之上再按空卡数加卡，例如 `{"gpu_cap": 5, "gpu_cap_extra": {"keep_empty": [1, 1, 1]}}`：`gpu_cap` 变为保底张数，`keep_empty` 第 n 项是持有第 `gpu_cap`+n 张卡时要给别人留的空卡数，项数决定最多多开几张（此例最多 8 张）。可选字段及默认值：`empty_s` 600、`cpu_max` 0.85。任务长短和时限不影响能用哪些卡；0.2.24 的 `job_s` 已取消，0.2.25 起写了它按非法字段处理。规则如下。
 
@@ -438,21 +454,29 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 }
 ```
 
-不带 `--host` 提交时，可选机器 = 有档案的机器 ∩ 标签约束 ∩ 容量上可能满足的机器。“不可能满足”（退出码 126 / rejected）只按静态条件判定：标签、核数、内存总量、卡的总容量与张数；探测失败、卡暂时不健康、当下没空位都不算，那是排队或稍后重试。`gtb sync [host…]` 把仓库 rsync 到各机 cwd；`--sync` 在提交时同步到该任务的全部可选机器（搬迁时不再同步，避免把之后改过的工作区推给已排队或在跑的任务）。没有档案的仓库必须 `--host X --cwd …`。档案由 agent 建：skill 写明“第一次在某台机器上配好环境后，把它登记进 `.gpu-turbo.json`”；空槽推送会列出尚未建档的空闲机器。
+不带 `--host` 时从项目档案中选机，按标签与资源容量筛选。退出码 126 表示没有候选机满足静态需求。暂时繁忙的节点仍可排队。项目没有档案时应指定 `--host HOST --cwd PATH`。`gtb sync` 和 `--sync` 通过 rsync 写入显式指定或档案列出的远端目录，按项目约定使用。它们不提供源码版本冻结。
 
-### 9.3 落位、pump、本地状态
+### 9.3 选机、待发请求和本机缓存
 
-- **落位**：取各可选机器的 `status` → 用 kernel 在本地逐个模拟放置 → 现在放得下的按模拟结果分发；放不下的按各机对该任务可用的总容量比例入队。
-- **outbox 的范围**：只有 `submit`、`exec`、`cancel`、`release`、`migrate_done` 进 outbox。`set_policy`、`shutdown`、`migrate_out` 是“按当前情况做的决定”，失败就失败、下次按当时的情况重做，绝不重放旧请求。被宿主机明确拒绝（非可重试错误）的请求立即从 outbox 删除并如实报错。outbox 里尚未送达的任务可以被 `gtb cancel` 直接撤掉。
-- **pump**（`gtb pump`，幂等，文件锁保护，至少间隔 20 s）：重放 outbox、前滚 migrating、做搬迁、刷新本地缓存。`gtb pump` 与会话级 `gtb wait` 的循环（每 30 s）同步执行它；阻塞式跟随（`logs -f`、`run`、`exec` 跟随、`wait <id>`）每轮按 20 s 间隔拉起后台 pump；其他命令只在距上次 pump 超过 20 s 时拉起一个后台 pump，不等它；`gtb fleet …` 子命令不拉 pump（`fleet init` 之后用户还没编辑配置，不能去连默认列表里的机器）。本地缓存以 `fleet.json` 的主机为准：缓存里多出来的主机读时忽略、写回时清掉。一次 pump 对每台机器至多取一次 status，在本地顺序模拟全部搬迁决定，代价不随排队任务数增长。同步 hook 不跑 pump：只读缓存，缓存旧于 60 s 时拉起一个后台 pump 且不等它。outbox 里未送达的任务在 `gtb ps` 里以 `undelivered` 状态显示。可选用 launchd 每分钟跑一次（`gtb fleet pump-agent on`）。
-- **跨机依赖**：`--after` 指向的任务（或 group）不全在同一台机器时，后继任务留在 controller 的 outbox 里（状态 `held`，`gtb ps` 可见），pump 每次检查各前驱：全部 succeeded → 此时再做落位并提交；任一前驱以非成功终态结束 → 丢弃并记一条 `job.cancelled(dep_failed)` 本地事件。同机依赖仍由宿主机解析（Mac 离线也推进）；跨机依赖需要某个 controller 在线才推进。
-- **本地状态** `~/.local/state/gpu-turbo/`：`outbox/`（完整请求）、`cache/fleet.json`（各机最近快照）、`sessions/<sid>.json`（见附录 A.3）。这些文件只由 controller 代码在文件锁下读写，hook 不直接碰。
+**初次提交。** 控制端取可选节点的快照，用调度内核模拟分配。优先选择现在可以启动的主机，其余按容量加权排队。一个数组可能分成多个目标请求，每个请求也可能含多个作业。
+
+**核对回执。** `~/.local/state/gpu-turbo/outbox/` 保存完整待发请求。`gtb pending` 只显示本机的请求号、操作、目标、状态、项目、作业和可重试标志，省略命令与环境。`--project PROJECT` 按请求中的项目筛选，缺少项目字段的操作可能不在筛选结果里。`undelivered` 表示尚未确认送达，节点可能已经接受。先查原任务回执和 `gtb info ID`，不要按名称重新提交。
+
+**显式重试。** `gtb retry REQUEST` 按持久化的请求号精确匹配一条记录。可重放的是 `submit`、`exec`、`cancel`、`release` 和历史 `migrate_done`。管理请求即使来自旧版待发目录也会被拒绝。已选定目标的请求沿用原编号和原目标。逐项查看 `accepted`、`duplicate`、`rejected`，不能只看整批退出码。取消数组成员可能改变剩余请求的编号，重试前重新查看 `pending`。
+
+**依赖。** 节点已接收的同机依赖由节点处理。多个前驱分属不同机器，或目标暂未确定时，后继可能在工作站保存为 `held`。对它执行 `retry` 才会重新核对前驱。未全部完成时继续等待，任一前驱失败则记录 `dep_failed`，全部成功才选定目标并投递。`wait ID` 和 `logs -f ID` 遇到尚未确认送达的本地任务会返回 125 并提示核对 `gtb pending`。
+
+**部分失败。** `cancel` 有任一项未确认时返回 125，查看 JSON 中的 `ids` 和 `errors` 分别核对成功与失败项。`retry` 返回 125 时检查逐项结果。依赖或目的节点变化可能让作业继续处于 `held`，再次处理前以 `pending` 中的当前请求号为准。
+
+**刷新。** `gtb pump` 只刷新本机快照、事件和位置索引，使用文件锁并跳过 20 秒内的重复刷新。会话等待也可以刷新观测结果。刷新不会重放待发请求、触发迁移或在后台启动补投进程。工作站的 `cache/fleet.json` 和 `sessions/<sid>.json` 可按本机观测更新。
+
 - **会话身份**：`GPU_TURBO_SESSION` → `CODEX_THREAD_ID` → `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` → `<agent>-<cwd 哈希>`（内层宿主优先：从 Claude Code 里派 `codex exec` 时两个变量同时存在，应记到 Codex 的会话上）。项目名：档案里的 `project` → git 顶层目录名。
 
 ### 9.4 CLI（`gtb`，全名 `gpu-turbo`）
 
 ```
-gtb status [host…] [--json]          每卡租户表 + CPU/内存 + 队列
+gtb capabilities --json              不联系节点，报告本机命令行为
+gtb status [host…] [--cached] [--json]  每卡租户表 + CPU/内存 + 队列
 gtb capacity [--json]                本项目现在还能用的空槽 + 排队任务的 blocked_reason
 gtb submit [opts] [--array A-B] [-f jobs.jsonl] [--after ID,…] -- <cmd>     入队后立即返回，打印 id
 gtb run    [opts] -- <cmd>           submit + 等到结束 + 跟日志
@@ -465,24 +489,30 @@ gtb ps [--all] [--history [N]] [--project P] / gtb info <id> / gtb logs <id> [-f
 gtb cancel <id|group>… / gtb release <id>
 gtb idle --ack                       本会话声明“没有更多可交的活”：在它下次 submit 之前不再推空槽
 gtb report [--since 7d] [--by project|host|gpu]
-gtb sync [host…] / gtb pump
-gtb fleet init | deploy | doctor | autostart on|off | pump-agent on|off | uninstall
+gtb why ID                           查看请求、排队原因及另取的当前样本
+gtb pending [--project PROJECT]       列出本机待发请求
+gtb retry REQUEST                    处理一条原请求，可能涉及多个作业
+gtb sync [host…]                     显式同步项目文件
+gtb pump                             只刷新观测结果
+gtb fleet init                       初始化本机配置
+gtb fleet doctor [host…]             诊断节点
 gtb events [--all]                   打印本会话未展示的、需要处理的事件；没有时重印最近一批；--all 含 queued / granted / started 等全部事件
-gtb hook --host claude|codex|agy <event>     各平台 hook 的统一入口（读 stdin JSON）
-gtb install [--agent claude|codex|agy|all] [--apply]   写本地启动脚本，默认只打印插件安装命令
+gtb install [--admin] [--agent claude|codex|agy|all] [--apply]
 ```
 
 资源选项包括 `-H/--host a,b`、`--gpus N|MIN-MAX`、`--vram 20G | --fixed-vram 20G`、`--exclusive`、`--light`、`--no-mps`、`--cpus N | --fixed-cpus N`、`--mem 32G | --fixed-mem 32G`、`--tag fp8`、`--priority low|normal|high`、`--name`、`--project`、`--cwd`、`--env K=V`、`--time-limit D`、`--idle-timeout D`、`--retries-oom N` 和 `--sync`。
 
 数组里 `{i}` 展开为下标。`-f jobs.jsonl` 每行一个 JSON 对象。键用下划线形式的选项名，如 `fixed_mem`，值可按命令行写成字符串。命令放在 `command`。提交和运行时缺少命令或命令全为空白均返回 2，只有 `reserve` 创建交互预留。
 
-退出码：0 成功；2 用法错误；`run` 与单任务 `wait --for finished` 透传任务退出码；120 cancelled；121 lost；122 timeout；123 oom（重试耗尽）；124 wait 超时；125 传输错误或宿主机拒绝（投递结果未知时也是 125，并提示“已记入 outbox，不要重新提交”）；70 gtb 自身的未预料错误（只打一行 `gtb: internal error: …` 加日志路径与 `next: gtb fleet doctor`，不向 agent 打 traceback）；126 请求不可能被任何机器满足。
+常见退出码为 0 成功、2 用法错误、70 内部错误、120 取消、121 丢失、122 任务超时、123 显存不足、124 等待超时、125 通信或投递异常、126 静态资源需求无法满足。`run` 与单任务 `wait --for finished` 透传任务退出码。`retry` 返回 125 也可能表示仍在等待、未投递或部分拒绝。结合 `state`、结果与待发列表判断。
 
-输出约定：人读文本；`--json` 时 stdout 只有一个 JSON 对象，空槽信息放在它的 `idle` 字段里（附录 A.2）。文本模式下，本项目有可用空槽时，这些命令的输出末尾加一行空槽提示（IDLE 行）：`submit`、`run`、`reserve`、`status`、`capacity`、`wait`、`events`、`ps`、`cancel`、`release`；`logs`、`info`、`report`、`sync`、`pump`、`idle`、`fleet`、`hook`、`install` 不加、也不为它做任何探测。提示只用 60 s 内的本地缓存；过期时只刷新“本项目已建档或本会话用过的、已部署的机器”，并行、总预算 3 s。“未建档机器 …”一行只出现在 `capacity`、`status` 和空槽提醒里。针对单个任务的命令（`logs`、`info`、`wait <id>`、`cancel <id>`）只联系该任务所在的机器。
+`--json` 输出一个 JSON 对象。`gtb why ID` 保留任务的 `reason` 和可用的 `reason_at`。节点可能复用近 30 秒的排队原因，因此对排队任务另取 `sample`，单独标记采样时间。样本可含整机可用内存、控制组余量、可调度量和卡数限制。时间不同的数值可能不同，取样失败时检查 `sample_error`。空槽字段见附录 A.2。
 
 事件的呈现：默认只呈现、也只因这些事件唤醒——任务到达终态、被重排（requeued）、reserve 获批、lease 即将到期 / 已到期、`job.idle`、`gpu.overcommit`、空槽；batch 任务的 queued / granted / started / moved 只推进游标。终态用各自的词（FINISHED / FAILED / OOM / LOST / TIMEOUT / CANCELLED），失败类下一行给 `next: gtb logs <id> --tail 100`。显存建议 = 每卡最高峰值 ×1.15 + 512 MiB 向上取整到 1G；它比预留小 2G 及以上、或任务未声明显存且已有峰值时，下一行给 `hint: next time pass --vram <N>G`。没有值的字段不打印。`gtb submit` 每个任务一行（`<id>  <host 或 held/undelivered>  <state>  <name>`，数组超过 8 个时折叠），本会话没有存活的 waiter 时再加一行 `next: keep one waiter running in the background: gtb wait`。
 
-会话级 `gtb wait`：启动时在会话文件里登记 `waiter`（pid、起始时间、心跳），已有存活的 waiter 就立刻以 0 退出，第一行写明 `gtb: waiter already running — nothing to do`；退出（含收到 SIGTERM）时清除登记。waiter 是否存活按心跳判断（心跳超过 90 s 没更新即视为已死）。默认超时 25 min，超时无事以 124 退出（skill 规定 124 就直接重启它）；带 `--notify codex` 时不设默认超时（Codex 不会因后台命令退出而被唤醒，超时退出等于 waiter 悄悄消失）。输出的第一行是一句摘要（如 `gtb: 2 events (j-12 finished; idle: l40 GPU0,1). Details below / gtb events`），随后是完整事件；每一批同时追加到会话文件的“未展示”队列（Claude Code 的后台任务通知不带 stdout）。`gtb events` 打印全部未展示的批次并标为已展示；没有未展示的就写 `no unread events` 并重印最近一批、标明 `(already shown)`。任何路径（wait、hook、events）取到的事件都先进这个队列再推进游标，所以不会被后到的事件覆盖。hook 注入给 agent 的那一批（`pending_events`）在同一次写入里标为已展示——agent 已经在上下文里看到它，`gtb events` 不再把它当未读重印。同理，本会话在前台已经看到结果的事不再作为事件叫醒它：`gtb run` / `gtb wait <id>` 跟随到结束的任务、本会话自己 `cancel` / `release` 的任务，其终态事件直接标为已展示。长轮询返回的事件都不需要处理时立即重新长轮询，不等下一个 30 s 周期。`--notify codex`：有事件时另外执行 `codex queue --thread "$CODEX_THREAD_ID" --message "[gpu-turbo 自动通知，不是用户消息] <摘要>；运行 gtb events 查看"`（Codex 的空闲会话不会被后台命令唤醒）。返回条件：本会话的任务结束 / 失败 / 被重排，预留获批或即将到期，或者出现了**上次没报过的**本项目可用空槽（按空槽签名去重，另有 30 min 冷却；会话 ack 过则不报）。返回前推进本会话的事件游标。持续存在的同一批空槽不会让它反复立即返回。
+会话级 `gtb wait` 登记进程、开始时间和心跳，已有活跃等待者时直接退出。心跳超过 90 秒视作失效。默认等 25 分钟，窗口到期返回 124，不代表任务超时。显式指定 `--notify codex` 时没有默认时限，有事件后尝试通过 `codex queue` 通知当前会话。带任务编号的 `wait` 直接跟随任务。
+
+`gtb events` 读取本会话未展示的事件并推进本地游标，没有新事件时可重印上一批并标为 `already shown`。`--all` 包括完整历史。本会话在前台已看到的终态和自己发起的取消、释放会抑制重复提示。
 
 例：
 
@@ -502,48 +532,28 @@ IDLE for project demo-proj: v100x4 GPU0,1,2,3 31.2G · 4090x2 GPU1 23.3G · 3090
 
 宿主机产生：`job.queued / job.granted / job.started / job.finished / job.requeued / job.cancelled / job.idle / job.moved / lease.expiring / lease.expired / gpu.overcommit / host.probe_failed / mps.unavailable`。“空槽”不是宿主机事件，由 controller 从各机快照合成。`mps.unavailable` 只记录（任务已经改用普通方式启动），不唤醒 agent。
 
-## 10. 多宿主包装
+## 10. 安装与管理边界
 
-### 10.1 仓库布局与目录归属
+### 10.1 实验客户端
 
-```
-.claude-plugin/marketplace.json            Claude Code 目录型 marketplace → plugins/gpu-turbo
-.agents/plugins/marketplace.json           Codex marketplace → plugins/gpu-turbo
-plugins/gpu-turbo/
-  .claude-plugin/plugin.json   .codex-plugin/plugin.json
-  bin/gtb  bin/gpu-turbo                   启动器（`python3 -I -B -S`，只把 ../src 插到 sys.path 最前；不受当前目录里同名模块影响）
-  src/gpu_turbo/
-    kernel/  node/  controller/  cli.py    ← 后端（Astra）
-    agent_hooks.py                         ← gtb hook 的实现（插件层）
-  skills/gpu-turbo/SKILL.md                三家共用
-  commands/{status,queue,doctor}.md
-  hooks/hooks.json                         Claude Code；全部转调 gtb hook <event>
-  .codex-plugin/plugin.json  plugin.json + hooks.json（Antigravity）  rules/AGENTS.md    各平台的清单、hook 配置、规则片段
-tests/{kernel,node,e2e,hooks}/   tools/build_pyz.py   docs/
-```
+从固定目录运行 `plugins/gpu-turbo/bin/gtb install`，在 `~/.local/bin` 安装指向该目录的 `gtb` 和 `gpu-turbo`。移动或删除源目录会影响启动。启动器用隔离模式加载 Python，避免项目中同名模块影响命令。可用 `--agent` 选择平台，`--apply` 才会调用平台工具安装静态指南。三个平台均不注册钩子。旧命令 `gtb hook` 只返回 0，不读取队列、不发送提示、不阻拦会话结束。
 
-### 10.2 通知通道（三家实测结果见附录 B）
+### 10.2 管理命令
 
-| | Claude Code | Codex | Antigravity |
-|---|---|---|---|
-| 主通道 | 后台 Bash 跑 `gtb wait`（空闲会话会被唤醒；通知不带 stdout → 运行 `gtb events`） | 交互式：后台终端会话跑 `gtb wait --notify codex`（不能用 `&`）；`codex exec`：单回合，前台跑 `gtb wait` 等完再继续 | 后台 run_command 跑 `gtb wait`（会唤醒，通知带 stdout） |
-| 兜底 | Stop 的 `asyncRewake` hook 充当 waiter | — | — |
-| 会话 id | `CLAUDE_CODE_SESSION_ID` | `CODEX_THREAD_ID`（hook 里取 stdin 的 `session_id`） | `ANTIGRAVITY_CONVERSATION_ID` |
-| hook 配置 | `hooks/hooks.json`，命令写 `"${CLAUDE_PLUGIN_ROOT}/bin/gtb" hook --host claude <Event>` | `.codex-plugin/plugin.json` 内联（必须内联，否则 Codex 会去加载 Claude 的 `hooks/hooks.json`），命令写 `"${PLUGIN_ROOT}/bin/gtb" hook --host codex <Event>` | 插件根目录 `hooks.json`，命令写 `sh ./bin/gtb hook --host agy <Event>`（不依赖可执行位）；不注册 PreToolUse（agy 的 PreToolUse 只能做权限决定，无法注入提示），该规则放在 `rules/AGENTS.md` |
+仅在维护端按需执行 `gtb install --admin`，额外安装 `gtb-admin`。每次指定一台已登记的主机。下表说明命令效果，实际操作须有节点管理授权。
 
-hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配）：
+| 命令 | 效果 |
+|---|---|
+| `gtb-admin policy HOST` | 对比当前策略和本机建议值，不应用 |
+| `gtb-admin policy HOST --apply` | 显式提交该主机策略，节点本地限制继续生效 |
+| `gtb-admin deploy HOST [--autostart]` | 必要时校验并原子替换程序包，重启更新的服务。不会降级或附带推送策略。仅指定 `--autostart` 才启用定时保活 |
+| `gtb-admin start HOST` | 显式确保调度进程运行 |
+| `gtb-admin autostart HOST on` 或 `off` | 添加或移除带 GTB 标记的开机和每 5 分钟保活记录 |
+| `gtb-admin uninstall HOST [--force]` | 卸载节点程序并移除保活。默认检查活动任务，`--force` 跳过此检查 |
 
-- **SessionStart**：本项目有任务时注入两三行摘要。
-- **UserPromptSubmit**（agy 是 PreInvocation）：投递本会话未读事件（游标保证只投一次）。
-- **Stop**（同步）：有已授予未认领的预留 → 拦一次；本会话有活跃任务却没有存活的 waiter → 拦一次，要求起后台 `gtb wait`；本会话用过 gtb、没有 ack、且本项目有上次没报过的空槽 → 拦一次，推空槽清单。遵守各家的防循环字段。
-- **StopWaiter**（仅 Claude，`async` + `asyncRewake`，timeout 86400）：会话文件里已有存活 waiter 就立刻 exit 0；否则登记自己并阻塞在 `wait_actionable`，有事件时往 stderr 写摘要并 exit 2。
-- **PreToolUse**（shell 类工具）：命令像是绕过 gtb 直接在 fleet 机器上起 GPU 任务时注入一句提示，不拦。没有意见时**不输出任何内容**（agy 把 `{}` 当拒绝）。
+更新运行中的服务时，部署工具会记录替换前的调度进程标识。若中途断线，用同一版本重新执行 `gtb-admin deploy HOST`。工具会检查节点程序包和调度进程是否都已切换，确认后才清除标记。
 
-“是否已有 waiter”只看会话文件里的登记（Claude 的 code mode 下 hook 输入里没有后台任务的命令行，另两家根本没有任务列表）。
-
-### 10.3 Skill 的规则
-
-所有 GPU / 重 CPU 活都走 gtb，不要自己看 nvidia-smi 挑卡；独立任务一次全交，流水线用 `--after`；能估显存就给 `--vram`，估不了就不给；只在确实需要时 `--exclusive`；不要自己设 priority；提交后保持一个后台 `gtb wait`（各家的起法见 §10.2）；它返回后运行 `gtb events`，先处理事件，再把空槽填上或 `gtb idle --ack`；新机器配好环境后登记进 `.gpu-turbo.json`。
+管理命令和普通命令分开可防误操作。两者若使用同一可执行任意命令的 SSH 账号，仍拥有同样的系统权限。真正隔离需由主机限制登录账号、可执行命令及文件写权限。
 
 ## 11. 场景表（评审与验收共用）
 
@@ -554,53 +564,48 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 | S3 | daemon 在“lease 已提交、supervisor 未起”时被杀 | 重启后补起，只起一份 |
 | S3b | supervisor 已 exec 命令后被 SIGKILL，daemon 随后重启 | 不补起；进程在则 orphaned，否则 lost |
 | S4 | 机器重启 | 运行中任务 lost，lease 清空，队列保留；装了 autostart 时 daemon 自行恢复 |
-| S5 | Mac 离线一晚 | 已入队任务照常启动、回收，依赖链照常推进；回来后事件齐全 |
+| S5 | 工作站离线 | 节点已接受的任务和同机依赖继续推进。工作站本地待发任务保持原状 |
 | S6 | 预留已授予，等待进程死了、会话结束了 | claim_ttl 到期收回给下一个；认领与到期并发时只有一个生效 |
 | S7 | 任务超出预留显存持续增长 | 临时提高自动预留，峰值稳定后弹性任务可再释放。超卖时关闭共卡并通知 |
 | S7b | 瘦身后邻居进卡，随后首次 eval 尖峰 | 有任务 OOM → 重排；尖峰方的预留和同画像任务被抬高，该卡不再接新任务 |
 | S8 | 整卡任务排在不断到来的小任务后面；另一个低份额项目持续提交短任务 | starvation_after 后成为饥饿任务，排空卡不被任何人回填，最终启动 |
 | S9 | 项目 A 提交 100 元素数组，随后项目 B 提交 1 个；只有一个槽轮流空出 | B 在下一个空槽启动；之后 A、B 轮转 |
-| S10 | floating 任务排在 3090，l40 先空出来 | 搬到 l40 启动 |
-| S10b | 两个 controller 同时泵；一个刚 migrate_out，submit 还在路上 | 另一个只会向同一目标补交；最终只有一份 |
-| S10c | 任务搬到 B 后未授予，A 又先空出来；或 A→B 尚未确认时又发起 B→A | 可再搬回 A（又一个新 id），不丢、不重复 |
+| S10 | 已排队任务遇到另一台主机空闲 | 刷新不搬迁 |
+| S10b | 另一端查询已有 `migrating` 任务 | 不补交后继，不确认迁移 |
+| S10c | 历史迁移链已有有效后继 | 沿链读取当前记录，保留原编号 |
 | S11 | cancel 运行中的任务；任务里起过 tmux server 和后台子进程 | 只有该 run 的子孙被杀；同账号其他进程毫发无损 |
-| S12 | exec / submit / cancel 的响应丢失，客户端重试 | 效果只发生一次 |
-| S13 | l40 GPU3；3090 的 2 张保留空卡；高优先级任务 | GPU3 永不授予；保留卡只在超过耐心值后才用，优先级不能绕过 |
+| S12 | 写请求的响应丢失 | 查询不补投，显式重试同节点同编号时复用原回执 |
+| S13 | 节点设置卡号范围及预留规则 | 不授予禁用卡，优先级不能绕过保留规则 |
 | S14 | nvidia-smi 超时；某一行是 [N/A]；一张卡掉线 | 只停受影响卡的授予；CPU 任务照常；不崩溃 |
-| S15 | submit 的 ssh 在响应返回前断开 | 重试只发往同一台机器，只有一个任务 |
-| S16 | 卡空出，本项目队列为空，会话处于空闲 | 后台 gtb wait 返回空槽清单并唤醒会话 |
+| S15 | 多项数组只有部分节点确认接收 | 核对各请求全部成员，仅重试确认需要处理的原请求 |
+| S16 | 卡空出，本项目队列为空 | 会话级等待可返回空槽信息，不自动分配新任务 |
 | S16b | 有空槽，但本项目排队的任务都放不进去 | 推送带 blocked_reason |
 | S17 | 未声明显存且无画像的任务 | 先占一张卡的全部可用显存，稳定后瘦身，第二个任务进同一张卡；跑完后画像生效 |
 | S18 | 纯 CPU 任务 | 按核数 / 内存排队，看不到 GPU |
 | S19 | --gpus 1-4，当下只有 2 张可用 | 以 2 张启动，环境变量如实反映 |
-| S20 | 训练 --after 评测；训练失败 | 评测 cancelled(dep_failed)；训练成功则评测自动入队 |
+| S20 | 评测依赖训练 | 节点内自动解锁或标记依赖失败。本地 `held` 等显式重试时才推进 |
 | S21 | 机器重启后任务的 cwd（在 /dev/shm）不存在 | run failed，原因写明，不重试 |
 
 ## 12. 测试策略
 
 - **kernel**：纯函数单测 + 确定性模拟器（假时钟、脚本化的外部占用与任务行为）。带种子的随机场景断言 I2 / I5 / I9 与活性。解析器用 5 台机器的真实探测输出做 fixture。
-- **node**：Linux 上用假 `nvidia-smi`（读状态文件的脚本）+ 独立 `GPU_TURBO_HOME` 跑真 daemon / supervisor / rpc，覆盖 S1、S3、S3b、S6、S11、S12、S14、S20。必须在 v100x4 的 Python 3.8 上通过。
-- **e2e（真卡）**：只在 4090x2 和 v100x4 上；用 ctypes 调 `libcuda.so.1` 的零依赖占显存脚本；覆盖 S1、S10、S16、S17、S19。3090 / l40 / 4090x4 只做只读探测。
-- **包装**：`claude --plugin-dir` 起真实会话，验证“排在占卡任务后面 → 释放 → 会话被唤醒并起任务”。
-- 测试只覆盖不变量和场景表，不为显然的分支堆用例。
+- **节点**。在隔离的 Linux 环境中使用模拟设备、临时数据库和目录测试调度、运行、恢复和读写边界。断网验证旧节点适配器与新节点读取，不接触真实队列。
+- **控制端**。覆盖断线、重复请求、部分拒绝、迁移历史、原会话通知和管理入口隔离。旧版真实集群脚本含管理与投递操作，不能作为普通查询或安装自检。
 
-## 13. 里程碑
+## 13. 从旧版升级
 
-1. **M1 kernel**：模型、可用量、选卡、排序、状态机、解析器、模拟器及测试。
-2. **M2 node**：SQLite 存储、daemon、supervisor、rpc、假 nvidia-smi 集成测试。
-3. **M3 controller**：CLI、ssh 传输、部署、fleet / 项目档案、落位、outbox、wait、附录 A 的 API、单机真卡 e2e。
-4. **M3b 搬迁**：migrate 两个 verb、pump 的前滚与搬迁、S10 / S10b / S10c。
-5. **M4 包装**：skill 与各平台清单可先行；hooks（`agent_hooks.py`）在附录 A 冻结后开工。
-6. **审查与修复**。
+1. 确认实际调用的 `gtb` 路径与版本。检查旧版插件缓存和定时作业是否仍指向旧副本，详见 [平台说明](PLATFORMS.md)。
+2. 在原工作站核对待发请求和已收到的作业号。保留这一端的待发目录，避免把它复制到其他机器。
+3. 通过 `gtb fleet doctor HOST` 查询能力与状态。节点维护单独安排。安装记录或本地测试结果不能证明节点已升级。
 
-## 14. 已知限制（接受，不处理）
+## 14. 已知限制
 
 - 任务用空环境 exec 子进程，同时 supervisor 又被杀：遗留进程认不出来，任务记 lost、lease 释放。它占的显存仍体现在 `memory.free` 里，不会导致超排。
 - 同一台机器上另一个 unix 账号也跑 gpu-turbo：互相视为外部，授予窗口不协调。
 - supervisor 被杀后 run 的退出码拿不到（记 lost）。
 - 每卡 MPS（§8.5）：只覆盖单卡任务；同卡有别的任务在算时，MPS 任务的利用率按整卡计，不会被判为空转（`job.idle`、`idle_timeout_s` 只在整卡空闲时对它们生效）；显存上限只对声明了 `--vram` 的任务生效，且按启动时的预留固定；MPS 客户端崩在硬件级错误上时可能波及同卡的其他 MPS 客户端（device-side assert 实测只影响自己）；gtb 自己结束任务时先 `terminate_client` 再发信号，不再因取消波及他人（§8.5），但任务进程被 gtb 以外的人或 OOM killer 直接杀掉时仍可能波及。
 
-## 附录 A：后端与包装层之间的契约
+## 附录 A 数据格式
 
 ### A.1 `rpc status` 的结果
 
@@ -608,7 +613,7 @@ hook 的行为（三家同一套逻辑，输入输出格式由 `--host` 适配�
 
 ```json
 {
-  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.2.25", "daemon_alive": true,
+  "host": "l40", "ts": 1796462400.0, "boot_id": "…", "version": "0.3.0", "daemon_alive": true,
   "policy": {"cpu_reserve": 2, "mem_reserve_mib": 8192, "clean_threshold_mib": 1536, "vram_margin_mib": 512},
   "gpus": [{
     "index": 0, "uuid": "GPU-…", "name": "NVIDIA L40",
@@ -648,7 +653,7 @@ CPU 空槽要求至少 1 个可排核且 `mem.free_mib > 0`。空槽提示只使
 }
 ```
 
-空槽 = 用 kernel 判定“一个声明 `slot_min_mib`（fleet 默认 4096）显存的普通单卡任务现在会被授予到这张卡”的卡（已遵守保留名额与策略）；只剩几百 MiB 的卡不算空槽。`signature` 是 `slots` 中**已建档**（`profiled: true`）的 (host, gpu) 集合的哈希；未建档机器上的变化不改变签名。项目没有档案时，以本会话提交过任务的机器为准。文本输出末尾的空槽提示、会话级 wait、Stop hook 三处都用同一个函数判定“有没有该报的空槽”。
+空槽 = 用 kernel 判定“一个声明 `slot_min_mib`（fleet 默认 4096）显存的普通单卡任务现在会被授予到这张卡”的卡（已遵守保留名额与策略）；只剩几百 MiB 的卡不算空槽。`signature` 是 `slots` 中**已建档**（`profiled: true`）的 (host, gpu) 集合的哈希；未建档机器上的变化不改变签名。项目没有档案时，以本会话提交过任务的机器为准。命令末尾的空槽提示和会话级等待使用相同的判定逻辑。
 
 ### A.3 会话文件 `sessions/<sid>.json`
 
@@ -656,46 +661,10 @@ CPU 空槽要求至少 1 个可排核且 `mem.free_mib > 0`。空槽提示只使
 {"session": "…", "agent": "claude-code", "project": "demo-proj", "cwd": "/…", "last_used": 1796462400.0,
  "jobs": ["j-…"], "submitted_hosts": {"demo-proj": ["l40"]}, "cursors": {"l40": 812, "@controller": 3},
  "unread": [[{"…": "一批原始事件"}]],
- "idle_sig_reported": "…", "idle_reported_at": 0, "idle_acked": false, "stop_nudged_at": 0,
- "stop_nudged": {"grant": "…", "waiter": "…", "idle": "…"},
+ "idle_sig_reported": "…", "idle_reported_at": 0, "idle_acked": false,
  "waiter": {"pid": 4242, "kind": "wait", "started_at": 0, "heartbeat": 0}, "last_batch": []}
 ```
 
-### A.4 hook 入口与它能用的 API
+### A.4 平台接入
 
-`gtb hook --host <claude|codex|agy> <event>`：stdin 是宿主平台的 hook JSON，stdout 是该平台要求的 JSON。CLI 把它转给 `gpu_turbo.agent_hooks.main(argv) -> int`，把 `gtb install` 转给 `gpu_turbo.install.main(argv) -> int`。`agent_hooks.py`只通过 `gpu_turbo.controller.api` 的下列函数拿数据，不自己 ssh、不直接读写状态文件：
-
-```python
-session_brief(session, project) -> str            # 两三行摘要；本项目没有任务时为空串
-pending_events(session) -> list                   # 新读到且需要处理的事件（§9.5 的 dict）；调用即推进游标并把这一批标为已展示
-capacity(project, session=None, hosts=None) -> dict   # A.2
-stop_idle(session, project) -> dict | None        # Stop hook 本次该提醒的空槽（已过 ack、签名去重、30 min 冷却）；没有则 None
-unclaimed_grants(session) -> list                 # 已授予未认领的 reserve（id、host、gpus、claim_by）
-has_active_jobs(session) -> bool
-wait_actionable(session, project, timeout_s) -> list   # 阻塞到有事可做；返回事件，空槽以 {"kind": "capacity.idle", "data": A.2} 表示
-register_waiter(session, kind) -> bool            # kind: "wait" | "stop-hook"。已有存活 waiter 返回 False；
-                                                  # 例外："wait" 可以接管存活的 "stop-hook"（后者下次心跳发现被接管即退出 0）
-clear_waiter(session) -> None
-has_live_waiter(session) -> bool
-session_state(session) -> dict                    # A.3 的只读副本
-mark_stop_nudged(session, kind, key) -> None      # kind: grant | waiter | idle；key 用于“同一件事只拦一次”；idle 同时记为“已报告”的空槽签名
-project_of(cwd) -> str                            # §9.3 的项目名规则
-fleet_aliases() -> list                           # fleet.json 里全部 ssh 别名（含备用别名）
-render(events) -> str                             # 与 gtb wait 相同的人读文本（第一行是摘要）
-```
-
-除 `wait_actionable` 外，这些函数只读本地缓存（缓存旧于 60 s 时拉起后台 pump，不等待），必须在 1 s 内返回；`wait_actionable` 可以长时间阻塞。
-
-## 附录 B：各宿主平台事实
-
-实测于 2026-12-05：Claude Code 2.1.337、Codex CLI 0.172.0、Antigravity CLI 1.5.24。完整报告与证据整理在 `docs/PLATFORMS.md`。要点：
-
-| | Claude Code | Codex | Antigravity |
-|---|---|---|---|
-| 后台命令结束唤醒空闲会话 | 会（code mode 也会），通知不带 stdout | **不会**；用 `codex queue --thread` 自唤醒（须在沙箱外） | 会，通知带 stdout |
-| 插件 `bin/` 在模型 shell 的 PATH 上 | 在；hook 进程里不在 | 未证实 | 工作区插件不在；已安装插件未证实 |
-| hook 注入 | `additionalContext` | `additionalContext` | `injectSteps` |
-| 拦截停下 | `{"decision":"block"}` | `{"decision":"block"}` | `{"decision":"continue"}` |
-| 安装 | `claude plugin marketplace add <仓库>` + `claude plugin install gpu-turbo@gpu-turbo` | `codex plugin marketplace add <仓库>` + `codex plugin add gpu-turbo@gpu-turbo` + `gtb install` | `agy plugin install <仓库>/plugins/gpu-turbo` + `gtb install` |
-
-未验证：Codex 插件自带 hook 与 bin 的实际运行；`asyncRewake` 的 timeout 能否撑满 86400 s 以及连续唤醒 8 次的计数何时清零；Codex / agy 上超长阻塞是否稳定。
+控制端命令是各平台的共同入口。会话标识、等待方式、旧插件缓存与历史测试见 [PLATFORMS.md](PLATFORMS.md)。

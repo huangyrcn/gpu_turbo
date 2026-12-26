@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import os
 from pathlib import Path
@@ -9,9 +9,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from gpu_turbo.controller.client import Client
-from gpu_turbo.controller.transport import SSH, Transport, Unreachable, archive, content_hash
-from gpu_turbo.node.common import VERSION
+from gpu_turbo.controller.admin import AdminClient, AdminTransport
+from gpu_turbo.controller.local import Failure
+from gpu_turbo.controller.transport import RPCError, SSH, Transport, Unreachable, archive, content_hash
+from gpu_turbo.node import store
+from gpu_turbo.node.common import VERSION, acquire
 
 
 class TransportTests(unittest.TestCase):
@@ -28,6 +30,24 @@ class TransportTests(unittest.TestCase):
         stub = self.root / "ssh"
         stub.write_text("#!/bin/sh\nfor arg do prev=$last; last=$arg; done\n" + script)
         stub.chmod(0o755)
+
+    def test_read_uses_isolated_adapter_and_never_falls_back_to_node_rpc(self):
+        self.ssh('case "$last" in "python3 -IBS -c "*) exec /bin/sh -c "$last";; *) touch "$HOME/fallback"; exit 1;; esac\n')
+        code = self.root / ".local/share/gpu-turbo/gpu_turbo.pyz"
+        code.parent.mkdir(parents=True)
+        code.write_bytes(archive())
+        state = self.root / ".local/state/gpu-turbo"
+        req = dict(v=1, op="list", args={}, client=dict(version="9.9.9"))
+        with self.assertRaisesRegex(Unreachable, "offline"):
+            self.t.rpc("h", req)
+        self.assertFalse(state.exists())
+        with closing(store.connect(state)) as db, acquire(state / "daemon.lock"):
+            self.assertEqual(self.t.rpc("h", req), {"jobs": []})
+            with self.assertRaisesRegex(RPCError, "unsupported query protocol"):
+                self.t.rpc("h", dict(req, v=2))
+            self.assertFalse((state / "wake").exists())
+            self.assertFalse(db.execute("SELECT * FROM requests").fetchall())
+        self.assertFalse((self.root / "fallback").exists())
 
     def test_timeout_tries_alias_and_json_ignores_banner(self):
         self.ssh("""if [ "$prev" = primary ]; then exec sleep 5; fi
@@ -46,6 +66,10 @@ echo logout
         self.ssh('exec /bin/sh -c "$last"\n')
         code = self.root / ".local/share/gpu-turbo/gpu_turbo.pyz"
         data = archive()
+        with self.assertRaises(Failure):
+            self.t.remote("h", "upload", VERSION, content_hash(), data=data)
+        self.assertFalse(code.exists())
+        self.t = AdminTransport(self.t.config)
         self.assertTrue(self.t.remote("h", "upload", VERSION, content_hash(), data=data))
         before = code.read_bytes()
         with self.assertRaisesRegex(Unreachable, "hash mismatch"):
@@ -63,6 +87,76 @@ echo logout
         self.assertTrue(self.t.remote("h", "upload", VERSION, content_hash(), data=data))
         self.assertEqual(code.read_bytes(), before)
 
+    def deployment(self, existing=True):
+        # Exercise the actual upload, metadata, confirmation and read adapter
+        # in a temporary HOME. Simulate only the lifecycle of the lock holder.
+        self.ssh('case "$last" in *" node ensure"|*" node admin") exit 1;; esac\nexec /bin/sh -c "$last"\n')
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        state = self.root / ".local/state/gpu-turbo"
+        stack.enter_context(closing(store.connect(state)))
+        client = AdminClient(dict(self.t.config, defaults={}))
+        holder, generation = None, 0
+
+        def start(h):
+            nonlocal holder, generation
+            if holder is None:
+                generation += 1
+                holder = stack.enter_context(acquire(state / "daemon.lock"))
+                holder.seek(0)
+                holder.truncate()
+                holder.write(str(generation))
+                holder.flush()
+
+        def shutdown(h, req):
+            nonlocal holder
+            self.assertEqual(req["op"], "shutdown")
+            holder.close()
+            holder = None
+            return dict(shutdown=True)
+
+        if existing:
+            code = self.root / ".local/share/gpu-turbo/gpu_turbo.pyz"
+            code.parent.mkdir(parents=True)
+            code.write_bytes(archive() + b"old build")
+            start("h")
+        stack.enter_context(patch.object(client.transport, "ensure", side_effect=start))
+        stack.enter_context(patch.object(client.transport, "admin", side_effect=shutdown))
+        return client
+
+    def test_deploy_recovers_lost_upload_without_accepting_old_daemon(self):
+        client = self.deployment()
+        t = client.transport
+        # An upload committed on the node, but the SSH reply never arrived.
+        self.assertTrue(t.remote("h", "upload", VERSION, content_hash(), data=archive()))
+        self.assertTrue(t.remote("h", "meta")["restart_required"])
+        with self.assertRaises(Failure):
+            self.t.remote("h", "confirm_deploy", content_hash())
+        with patch.object(client, "stop"), self.assertRaisesRegex(Unreachable, "not confirmed"):
+            client.deploy("h")
+        self.assertTrue(t.remote("h", "meta")["restart_required"])
+        self.assertFalse(client.deploy("h")["uploaded"])
+        self.assertFalse(t.remote("h", "meta")["restart_pending"])
+        self.assertFalse(client.deploy("h")["uploaded"])
+        t.admin.assert_called_once()
+
+    def test_deploy_recovers_lost_hello_without_second_restart(self):
+        client = self.deployment()
+        with patch.object(client, "read", side_effect=Unreachable("lost reply")), self.assertRaises(Unreachable):
+            client.deploy("h")
+        meta = client.transport.remote("h", "meta")
+        self.assertTrue(meta["restart_pending"])
+        self.assertFalse(meta["restart_required"])
+        self.assertFalse(client.deploy("h")["uploaded"])
+        self.assertFalse(client.transport.remote("h", "meta")["restart_pending"])
+        client.transport.admin.assert_called_once()
+
+    def test_fresh_deploy_never_requests_shutdown(self):
+        client = self.deployment(existing=False)
+        self.assertTrue(client.deploy("h")["uploaded"])
+        self.assertFalse(client.transport.remote("h", "meta")["restart_pending"])
+        client.transport.admin.assert_not_called()
+
     def test_uninstall_removes_cron_and_code_before_shutdown(self):
         self.ssh('exec /bin/sh -c "$last"\n')
         code = self.root / ".local/share/gpu-turbo/gpu_turbo.pyz"
@@ -78,7 +172,7 @@ echo logout
         with closing(sqlite3.connect(str(state / "state.db"))) as db:
             db.execute("CREATE TABLE meta (key PRIMARY KEY, value)")
             db.execute("BEGIN IMMEDIATE")
-            client = Client(self.t.config, self.t)
+            client = AdminClient(self.t.config)
             client.meta("h")
             with patch.object(client, "read", return_value=dict(jobs=[])), ThreadPoolExecutor() as pool:
                 result = pool.submit(client.uninstall, "h", False)

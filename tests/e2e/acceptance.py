@@ -10,6 +10,7 @@ import uuid
 
 from gpu_turbo.controller import local
 from gpu_turbo.controller.client import Client
+from gpu_turbo.controller.admin import AdminClient
 from gpu_turbo.controller.transport import SSH, probe
 from gpu_turbo.node.common import atomic
 
@@ -84,7 +85,7 @@ class Fleet(unittest.TestCase):
         for h in HOSTS:
             cls.remote[h] = ssh(h, "mktemp -d /dev/shm/gt-test-XXXXXXXX")
             cls.addClassCleanup(ssh, h, "rm -r -- " + shlex.quote(cls.remote[h]))
-            cls.addClassCleanup(Client(cls.defaults).push_policy, h)
+            cls.addClassCleanup(AdminClient(cls.defaults).push_policy, h)
             cls.addClassCleanup(cls.cleanup_host, h)
         (cls.folder / ".gpu-turbo.json").write_text(json.dumps(dict(project=cls.project,
             hosts={h: dict(cwd=d) for h, d in cls.remote.items()})))
@@ -155,10 +156,13 @@ class Fleet(unittest.TestCase):
         return r["job"]
 
     def test_e01_deploy(self):
-        self.cli("fleet", "deploy", *HOSTS)
+        admin = AdminClient(self.config)
+        for h in HOSTS:
+            admin.deploy(h, autostart=True)
+            admin.push_policy(h)
         doctor = self.cli("fleet", "doctor", *HOSTS)["hosts"]
         self.assertTrue(all(doctor[h]["ok"] for h in HOSTS), doctor)
-        again = self.cli("fleet", "deploy", *HOSTS)["hosts"]
+        again = {h: admin.deploy(h) for h in HOSTS}
         self.assertTrue(all(not r["uploaded"] and not r["policy_changed"] for r in again.values()))
         print("doctor", doctor, "redeploy", again, flush=True)
         fast = dict(self.config, defaults=dict(self.config["defaults"], tick_busy_s=.4, tick_idle_s=.8,
@@ -169,7 +173,7 @@ class Fleet(unittest.TestCase):
         atomic(local.paths()[0], fast)
         self.client.config = fast
         for h in HOSTS:
-            self.client.push_policy(h)
+            AdminClient(self.client.config).push_policy(h)
 
     def test_e02_queue(self):
         h = HOSTS[0]
@@ -361,7 +365,7 @@ class Fleet(unittest.TestCase):
         finally:
             stop_external(h, self.external.pop(h), path)
 
-    def test_e08_m6_migration(self):
+    def test_e08_refresh_keeps_queued_job_in_place(self):
         a, b = HOSTS
         for h in HOSTS:
             self.require_cards(h, 1)
@@ -380,24 +384,14 @@ class Fleet(unittest.TestCase):
         self.assertEqual((queued["state"], set(queued["variants"])), ("queued", set(HOSTS)))
         self.cli("cancel", guards[b])
         self.eventually(lambda: self.memory_restored(b, self.allowed[b]), "V100 hogs released")
-        # A single-job waiter contacts only its node. A controller pump drives the cross-host move.
-        def moved():
-            self.cli("pump")
-            return self.job_at(a, old)["state"] == "moved"
-        self.eventually(moved, "pump migrates queued job")
-        result, = self.cli("wait", old, "--timeout", "160s")["jobs"]
-        new = result["id"]
-        self.assertEqual((result["was"], result["host"], result["prev"], result["state"]), (old, b, old, "succeeded"))
-        self.assertGreater(result["arrived_at"] - queued["arrived_at"], 60)
-        source = self.job_at(a, old)
-        self.assertEqual((source["state"], source["to"], source["successor"]), ("moved", b, new))
-        self.assertIn(new + " (was " + old + ")", self.cli("info", old, text=True))
-        log = self.cli("logs", old)["log"]
-        self.assertIn(b + " " + new, log)
-        self.assertIn("mib=128", log)
+        # A spare destination is not authorization to move an existing job.
+        self.cli("pump")
+        self.assertEqual(self.job_at(a, old)["state"], "queued")
         self.cli("cancel", guards[a])
+        result, = self.cli("wait", old, "--timeout", "160s")["jobs"]
+        self.assertEqual((result["host"], result["id"], result["state"]), (a, old, "succeeded"))
+        self.assertIn("mib=128", self.cli("logs", old)["log"])
         self.eventually(lambda: self.memory_restored(a, self.allowed[a]), "4090 hogs released")
-        print("M6", a, old, "moved ->", b, new, result["state"], log.strip(), flush=True)
 
     def job_at(self, host, jid):
         return self.client.read(host, "info", id=jid)["job"]
@@ -423,7 +417,7 @@ class Fleet(unittest.TestCase):
         atomic(local.paths()[0], self.defaults)
         self.client.config = self.defaults
         for h in HOSTS:
-            self.client.push_policy(h)
+            AdminClient(self.client.config).push_policy(h)
             s = self.snap(h)
             self.assertEqual(s["policy"], self.client.policy(h))
             self.assertFalse(any(j["project"] == self.project for j in s["jobs"]))

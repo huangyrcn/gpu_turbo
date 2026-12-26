@@ -1,4 +1,7 @@
-# gpu-turbo
+# GPU Turbo 0.3.0
+
+**查询不会发任务。** 即使本机有其他项目的待发请求，查看状态、日志、用量或等待作业都不会重放请求、迁移任务、部署程序、修改节点策略或拉起离线服务。工作站仍会更新本地快照、索引和会话记录。已入队任务由节点独立调度。
+
 
 `gtb` 通过 SSH 向 Linux 节点提交 GPU、NPU 和 CPU 任务。每台节点只有一个调度进程，它在同一事务里分配资源、登记运行和预留额度。多个终端或 agent 可以同时提交，节点负责排队、启动、记账和回收。
 
@@ -11,6 +14,7 @@
 ```bash
 plugins/gpu-turbo/bin/gtb install
 gtb --version
+gtb capabilities --json  # 本机行为检查，未配置 SSH 也能用
 gtb fleet init
 ```
 
@@ -18,15 +22,20 @@ gtb fleet init
 
 ## fleet 首次配置
 
-**先编辑 `~/.config/gpu-turbo/fleet.json`。** `fleet init` 只生成示例。删掉不由你管理的节点，配置 SSH 别名、可用卡号 `gpus_allowed`、保留空卡数 `reserve_empty`、临时目录 `scratch` 和日志目录 `log_dir`。要在某台主机上限制同时使用的卡数而不固定卡号，在该主机写 `~/.local/state/gpu-turbo/local.json`（`gpu_cap`，需要时再写 `gpus_allowed` 替换推送来的卡号），它不随策略推送，见 DESIGN 的主机策略一节。普通命令也可能在后台刷新整份清单。
+先编辑 `~/.config/gpu-turbo/fleet.json`，只保留获准访问的主机。下面是连接已配置的 0.3.0 节点所需的最小清单。SSH 别名需指向实际运行该节点的受管账号。
 
-以下假设已登记并获准管理 `gpu1`。部署会写入节点程序与策略，默认配置开机及每 5 分钟保活。需要跳过 crontab 时加 `--no-autostart`。省略主机名会部署到清单里的所有节点。
+```json
+{"version": 1, "defaults": {}, "hosts": {"gpu1": {"ssh": ["gpu1"]}}}
+```
 
 ```bash
-gtb fleet deploy gpu1
-gtb fleet doctor gpu1
+gtb fleet doctor gpu1 --json
 gtb status gpu1
+gtb status gpu1 --cached   # 只读工作站最近的样本，标明时间，不连接节点
+gtb pending
 ```
+
+旧版 0.2.25 节点可使用新版只读查询。向旧版提交时保留原有主机策略配置，客户端仍校验除主机内存上限外的策略差异。新版节点声明 `node_policy` 能力后，由节点决定策略。运行中的旧版客户端、定时器和其他工作站需要分别核对版本。
 
 ## 提交和等待
 
@@ -36,10 +45,11 @@ gtb status gpu1
 gtb submit -H gpu1 --cwd /data/demo --project demo --gpus 1 --vram 18G --cpus 8 --mem 32G -- python train.py
 ```
 
-记下返回的任务 ID，以下用 `j-example` 代替。断线后用同一 ID 接着查。若返回 125 并提示已写入 outbox，GTB 会补投，重复提交可能导致任务运行两次。
+记下返回的任务 ID，以下用 `j-example` 代替。断线后用同一 ID 接着查。如果返回 125 并提示已写入本地待发目录，先核对原请求，暂不新建同一个实验。
 
 ```bash
 gtb info j-example
+gtb why j-example
 gtb logs j-example --tail 100
 gtb wait --json j-example
 ```
@@ -51,7 +61,14 @@ gtb submit --array 0-15 --gpus 1 --vram 18G --mem 32G -- python train.py --idx '
 gtb submit --after g-example --gpus 0 --cpus 4 --mem 8G -- python summarize.py
 ```
 
-`--after` 等所有前驱成功后入队，前驱跨机时需保持控制端在线。可变工作区按需用 `gtb sync` 同步。使用冻结快照的项目继续按项目协议准备远端目录。
+同一节点的 `--after` 由节点推进。跨机依赖保存在原工作站，须在依赖完成后按请求编号显式重试。可变工作区按需用 `gtb sync` 同步。使用冻结快照的项目继续按项目协议准备远端目录。
+
+## 断线与补投
+
+1. 用 `gtb pending --project demo --json` 查看原工作站的待发请求、目标和涉及的作业。它仅显示编号与范围，不打印命令或环境变量。每台工作站各自保存待发目录。
+2. 用 `gtb info JOB` 对照节点上的真实状态。请求可能已送达但缺了回执。用 `gtb why JOB` 查看调度器记录的阻塞原因和另取的样本。最新余量与当时的阻塞原因可能不同。
+3. 确认仍需重发时运行 `gtb retry REQUEST`。它只处理指定请求。已选定目标的请求沿用原编号。一个请求可包含一组作业，重试前核对整个列表。节点回执有保留期，过期后须先对账，尤其注意交互命令。两端分别执行 `submit` 会产生不同的作业编号。
+4. `gtb pump` 只刷新快照与事件。不确定是否送达时，不要在另一台工作站重交。仅在本机等待投递的作业，`wait JOB` 和 `logs JOB -f` 会返回 125 并提示核对待发记录。
 
 ## 资源怎么填
 
@@ -79,30 +96,34 @@ gtb submit --after g-example --gpus 0 --cpus 4 --mem 8G -- python summarize.py
 
 同一控制端按目标主机合并等待，最多并发 8 条 SSH 通道，其中 2 条专供控制请求。各等待进程独立取得结果。单任务 `wait` 和 `run` 保留程序退出码。GTB 状态码包括 120 取消、121 丢失、122 运行超时、123 OOM、124 等待超时、125 传输或请求失败、126 无合适主机。用法错误返回 2，内部错误返回 70。
 
-## 更新仓库之后
+## 管理与升级
 
-`gtb --version` 显示程序版本。用 `command -v gtb` 和 `gtb fleet doctor` 对照实际入口和节点。节点包是 `~/.local/share/gpu-turbo/gpu_turbo.pyz`，只包含节点所需代码。标准控制端按 [VERSION](plugins/gpu-turbo/src/gpu_turbo/node/common.py) 判断升级，主机策略不一致时也可能写回策略。
+只有授权维护端需要另装管理命令。部署每次指定一台主机，安装程序、应用策略和设置开机启动各自独立。下列命令展示单独操作，按需使用。
 
-| 控制端相对节点 | 标准控制端行为 |
-| --- | --- |
-| 版本较高 | 普通 RPC 发现版本不匹配后自动部署并切换调度进程 |
-| 同版但包哈希不同 | `status` 和 `fleet doctor` 提示差异。需要覆盖时从目标检出显式部署 |
-| 版本较低 | 协议兼容时继续使用，不降级节点 |
+```bash
+plugins/gpu-turbo/bin/gtb install --admin
+gtb-admin deploy gpu1
+gtb-admin policy gpu1          # 预览本地配置与节点现行策略
+gtb-admin policy gpu1 --apply  # 明确应用已核对的配置
+gtb-admin autostart gpu1 on
+```
 
-插件副本另行更新，清单版本与节点版本独立。安装命令可由 `gtb install --agent claude`、`--agent codex` 或 `--agent agy` 打印。更新后用 `diff -rq plugins/gpu-turbo <副本目录>` 核对实际内容。
+部署会启动或重启服务。新节点首次用于实验前核对主机名、工作目录和资源策略。启用节点本地卡数上限等配置见[设计说明](docs/DESIGN.md)。0.3.0 节点估算内存余量时会扣除可回收的干净文件缓存，不改系统内存限制。单独升级工作站不会改变服务端的调度算法。
 
-- **Claude Code** 使用 `claude plugin marketplace update gpu-turbo` 和 `claude plugin update gpu-turbo@gpu-turbo`，再重启会话。调试可用 `claude --plugin-dir` 加载检出目录。
-- **Codex** 使用 `codex plugin add gpu-turbo@gpu-turbo`，确认 hooks 已信任，并核对会话能否执行 SSH 和 `codex queue`。需要持续等待时用 `gtb wait --notify codex`。
-- **Antigravity** 使用 `agy plugin install /path/to/repo/plugins/gpu-turbo`，检查副本中的 `bin/gtb` 和 `src/`。
+普通 `gtb` 不能部署程序或写策略，普通节点请求也拒绝管理操作。具有完整 SSH shell 和同一系统账号写权限的使用者仍可直接改文件。需要强制隔离时须另行隔离系统账号、管理入口和作业执行权限。
+
+本版插件只提供静态说明，不注册自动钩子。旧插件副本可能仍会运行，更新前请先核对实际入口及所有待发请求。
 
 ## 排错与测试
 
 - **排队过久** 看 `gtb info` 的 `blocked_reason`。区分 CPU、主机内存、单卡显存和卡数限制。任务支持变卡数时可用 `--gpus 1-4`。
 - **节点失联** 先看 `gtb fleet doctor` 和 `gtb status --json` 中每台机器的 `unreachable`、`daemon_alive`、`ts`。汇总命令返回 0 仍可能有单机失联。
-- **内部错误** 保留错误行、版本和提示路径里的 traceback。hook 出错时会放行，可用仓库的 `tests/hooks/fixtures/` 在隔离环境复现。
+- **内部错误** 保留错误行、版本和提示路径里的 traceback。服务离线时联系维护者，不用实验命令尝试修复。
 
 仓库根目录的本地回归测试使用模拟设备，无需真实 GPU。真实集群验收脚本另见 [测试策略](docs/DESIGN.md)。
 
 ```bash
 PYTHONPATH=plugins/gpu-turbo/src python3 -B -m unittest discover -s tests -t .
 ```
+
+在装有 Bubblewrap（`bwrap`）且允许创建隔离环境的 Linux 上，运行 `tests/e2e/packaged.sh` 可离线验证打包后的命令。脚本用模拟 SSH 和设备分别测试新装、旧节点兼容和升级，核对作业历史及策略是否保留。仓库须包含 0.2.25 的 Git 历史。

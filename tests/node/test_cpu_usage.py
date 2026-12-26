@@ -34,6 +34,19 @@ class MemoryHealthTests(unittest.TestCase):
                                                                cgroup_growth_mib=10239))
                 (parent / "memory.stat").write_text("shmem 2097152\nfile 23456789\nanon 322122547200\n")
                 self.assertEqual(probe.cgroup_memory(42)["cgroup_growth_mib"], 150*1024 - 2)
+                # Clean file cache is dropped on demand; pages still to be written are not free yet.
+                gib = 2**30
+                (parent / "memory.stat").write_text(
+                    "anon %d\nshmem %d\nactive_file %d\ninactive_file %d\nfile_dirty %d\nfile_writeback %d\n"
+                    % (300*gib, gib, 100*gib, 30*gib, 6*gib, 4*gib))
+                self.assertEqual(probe.cgroup_memory(42), dict(cgroup_limit_mib=375*1024, cgroup_free_mib=130*1024 - 1,
+                                                               cgroup_growth_mib=149*1024))
+                detail = probe.cgroup_memory(42, details=True)["cgroup_room_detail"]
+                self.assertEqual(detail, dict(group="users", limit_mib=450*1024, current_mib=440*1024,
+                                              clean_cache_mib=120*1024))
+                (leaf / "memory.stat").write_text("anon 0\nshmem 0\nactive_file %d\n" % (500*gib))
+                self.assertEqual(probe.cgroup_memory(42)["cgroup_free_mib"], 130*1024 - 1)
+                (leaf / "memory.stat").unlink()
                 (parent / "memory.stat").write_text("anon unknown\n")
                 (parent / "memory.current").unlink()
                 (leaf / "memory.current").write_text("unknown")

@@ -85,16 +85,21 @@ class FollowAndWait(ControllerFixture):
         self.assertLess(time.time() - batch[0]["ts"], 2)
         self.assertEqual(polls[1:3], [2, 2])
 
-    def test_logs_follows_held_job_through_pump(self):
+    def test_wait_and_logs_require_explicit_delivery_of_held_job(self):
         parent, = self.call("submit", "-H", "a", "--", "true")["jobs"]
         child, = self.call("submit", "-H", "b", "--after", parent["id"], "--", "true")["jobs"]
         self.t.sims["a"].jobs[parent["id"]]["state"] = "succeeded"
         self.t.finish = "succeeded"
         local.save_cache(dict(local.cache(), ts=0))
-        with patch.object(api.subprocess, "Popen", side_effect=lambda *a, **kw: self.client.pump()) as launch, \
-                patch.object(cli.time, "sleep", side_effect=[None]):
-            self.assertEqual(self.call("logs", child["id"], "-f")["state"], "succeeded")
-        launch.assert_called_once()
+        with patch("subprocess.Popen") as launch, patch.object(cli.time, "sleep", side_effect=AssertionError("waited")):
+            for args in (("logs", child["id"], "-f"), ("wait", child["id"])):
+                error = self.call(*args, code=125)["error"]
+                self.assertIn("gtb pending", error)
+                self.assertIn(child["request_id"], error)
+            launch.assert_not_called()
+        self.assertNotIn(child["id"], self.t.sims["b"].jobs)
+        self.client.retry(child["request_id"])
+        self.assertEqual(self.call("logs", child["id"], "-f")["state"], "succeeded")
 
     def test_removed_host_and_internal_error(self):
         cfg = local.fleet()
@@ -234,6 +239,9 @@ class DatabaseCloseout(ControllerFixture):
 
         with patch.object(self.t, "rpc", side_effect=reject):
             self.pump()
+            self.assertFalse(rejected)
+            migration.migrate(self.client, self.client.snapshots(self.client.hosts))
+            self.assertEqual(len(rejected), 1)
             self.assertFalse(any(e["data"].get("state") == "rejected" for e in self.call("events")["events"]))
             self.assertEqual(self.client.info(j["id"])[1]["job"]["state"], "migrating")
         local.outcomes(spec, dest, "rejected", "old controller")
@@ -246,6 +254,7 @@ class DatabaseCloseout(ControllerFixture):
         def recovered(h, req):
             return rejected[req["req_id"]] if req.get("req_id") in rejected else rpc(h, req)
         with patch.object(self.t, "rpc", side_effect=recovered):
+            migration.migrate(self.client, self.client.snapshots(self.client.hosts))
             self.pump()
         self.assertNotIn("next", json.loads((self.dir / "cache/outcomes.json").read_text()))
         duplicate = self.client.enqueue(dest, "submit", jobs=[spec])
@@ -267,11 +276,17 @@ class DatabaseCloseout(ControllerFixture):
         self.assertEqual(self.client.pending(), [entry])
         self.assertNotIn(spec["id"], local.outcomes())
         self.pump()
+        self.assertEqual(self.client.pending(), [entry])
+        self.assertNotIn(("a", "submit"), self.t.calls)
+        for args in (("logs", spec["id"], "-f"), ("wait", spec["id"])):
+            self.assertIn("gtb pending", self.call(*args, code=125)["error"])
+        self.client.retry(entry[1]["request"]["req_id"])
+        self.assertFalse(self.client.pending())
         self.assertEqual(self.client.info(spec["id"])[1]["job"]["state"], "queued")
 
     def test_replay_rejection_goes_to_original_session(self):
         job, = self.call("reserve", "-H", "a")["jobs"]
-        self.client.enqueue("a", "exec", id=job["id"], run_id="attempt", command="false")
+        _, record = self.client.enqueue("a", "exec", id=job["id"], run_id="attempt", command="false")
         rpc = self.t.rpc
         def transport(h, req):
             try:
@@ -280,6 +295,9 @@ class DatabaseCloseout(ControllerFixture):
                 raise RPCError(dict(code="invalid_request", message=str(exc))) from exc
         with patch.dict(os.environ, GPU_TURBO_SESSION="other"), patch.object(self.t, "rpc", side_effect=transport):
             self.pump()
+            self.assertNotIn(("a", "exec"), self.t.calls)
+            with self.assertRaisesRegex(RPCError, "not claimable"):
+                self.client.retry(record["request"]["req_id"])
             self.assertFalse(self.call("events")["events"])
         line = self.call("events", as_json=False)
         self.assertIn("REJECTED " + job["id"], line)

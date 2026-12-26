@@ -109,6 +109,10 @@ def status(hosts):
             ram += "  commitments %.1f/%.1f GiB" % (mem["committed_mib"] / 1024, mem["commit_limit_mib"] / 1024)
         if "cgroup_limit_mib" in mem:
             ram += "  cgroup limit %.1f GiB" % (mem["cgroup_limit_mib"] / 1024)
+        if mem.get("cgroup_room_detail"):
+            room = mem["cgroup_room_detail"]
+            ram += "  tightest group %s %.1f GiB threshold, %.1f GiB clean cache discounted" % (
+                room["group"], room["limit_mib"] / 1024, room["clean_cache_mib"] / 1024)
         if mem.get("pause_reason"):
             ram += "  paused: " + mem["pause_reason"]
         lines.append("%s%s  CPU %.1f/%d schedulable%s  %s" % (
@@ -146,7 +150,8 @@ def submissions(out):
                      "  ".join("%s=%d" % pair for pair in sorted(counts.items()))))
     if out.get("compact_array"):
         jobs = jobs[:3] + jobs[-1:]
-    lines.extend("  ".join((j["id"], destination(j), j["state"], j["name"])) for j in jobs)
+    lines.extend("  ".join((j["id"], destination(j), j["state"], j["name"])) +
+                 field("request", j.get("request_id")) for j in jobs)
     if out.get("error"):
         lines.append("gtb: " + out["error"])
     if out.get("needs_waiter"):
@@ -169,6 +174,8 @@ def jobs_table(out):
         if j["state"] == "running" and peak:
             reserved += " (peak " + peak + ")"
         notes = [j.get("reason") or j.get("blocked_reason"), "was " + j["prev"] if j.get("prev") else None]
+        if j.get("pending_request") or j.get("request_id"):
+            notes.append("pending " + (j.get("pending_request") or j["request_id"]))
         cards = [l["gpu_index"] for l in leases] or j.get("gpus", [])
         rows.append([j["id"], j["name"], j.get("host") or "-", j["state"], joined(cards) or "-", reserved or "-",
                      age(j.get("ended_at", time.time()) - j["enqueued_at"]), " · ".join(filter(None, notes))])
@@ -186,6 +193,8 @@ def job_info(out):
     label = j["id"] + (" (was %s)" % out["was"] if out.get("was") else "")
     lines = [label + " (" + j["name"] + ")", "status=" + j["state"] + field("host", j.get("host")) +
              field("project", j["project"]) + field("blocked_reason", j.get("blocked_reason")) + field("reason", j.get("reason"))]
+    if out.get("pending_request") or j.get("request_id"):
+        lines.append("pending " + (out.get("pending_request") or j["request_id"]))
     current = latest_leases(out["leases"])
     reserved, peak = allocation(j, current)
     resources = field("gpu", joined([l["gpu_index"] for l in current] or j.get("gpus", [])))
@@ -230,7 +239,17 @@ def waited(items):
 
 
 def text(op, out):
+    if op == "why":
+        from .explain import render
+        return render(out)
+    if op == "pending":
+        return "\n".join("%s  %s  %s  %s  %s" % (
+            row["request"], row["op"], row["host"] or "-", row["state"],
+            ", ".join(j for j in row["jobs"] if j)) for row in out["requests"]) or "No pending requests."
     if op == "status":
+        if out.get("source") == "cache":
+            return "\n".join("CACHE %s  %s\n%s" % (h, stamp(snap.get("ts")) or "unknown",
+                                                        status({h: snap})) for h, snap in out["hosts"].items())
         return status(out["hosts"])
     if op == "wait" and (out.get("timed_out") or out.get("events") == []):
         return "gtb: no events (timed out) — restart: gtb wait"
@@ -281,7 +300,9 @@ def text(op, out):
     if op in ("cancel", "release"):
         was = out.get("was", {})
         ids = [j + (" (was %s)" % was[j] if j in was else "") for j in out["ids"]]
-        return "%s requested for %s" % (op, ", ".join(ids))
+        lines = ["%s requested for %s" % (op, ", ".join(ids))] if ids else []
+        lines.extend("%s not confirmed for %s: %s" % (op, jid, err) for jid, err in out.get("errors", {}).items())
+        return "\n".join(lines)
     if op == "idle":
         return "Idle acknowledged. Slot reminders resume on your next submission."
     return json.dumps(out, ensure_ascii=False, indent=2)

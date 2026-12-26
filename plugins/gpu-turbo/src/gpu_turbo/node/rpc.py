@@ -7,10 +7,11 @@ import time
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
-from . import daemon, probe, store
+from . import daemon, probe, query, store
 from .common import (LOG_CHUNK, VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
                      number, policy, policy_hash, strings)
 
+ADMIN = frozenset(("shutdown", "set_policy"))
 WRITES = {"submit", "exec", "cancel", "release", "set_policy", "shutdown", "migrate_out", "migrate_done"}
 
 
@@ -389,7 +390,8 @@ def log_chunk(db, a):
 
 def read_op(db, home, op, a, p):
     if op == "hello":
-        return dict(version=VERSION, content_hash=package_hash(), v=1, policy_hash=policy_hash(p), daemon_alive=locked(home / "daemon.lock"))
+        return dict(version=VERSION, content_hash=package_hash(), v=1, policy_hash=policy_hash(p),
+                    daemon_alive=locked(home / "daemon.lock"), capabilities=["readonly", "node_policy", "admin"])
     if op == "status":
         raw = store.meta(db, "raw", {})
         fresh_probe = time.time() - raw.get("ts", 0) > 5
@@ -453,17 +455,18 @@ def mismatch(req, p):
             return error("policy_mismatch", "push policy")
 
 
-def handle(home, req):
+def handle(home, req, *, admin=False):
     check(isinstance(req, dict) and string(req["op"]), "invalid request")
     op, args = req["op"], req["args"]
     check(isinstance(args, dict), "args must be an object")
-    if not daemon.ensure(home):
-        return error("daemon_not_running", "daemon not running; wake requested")
+    if (op in ADMIN) != admin:
+        return error("forbidden", "management and experiment operations have separate entry points")
+    if op not in WRITES:
+        return query.handle(home, req)
+    if not locked(home / "daemon.lock"):
+        return error("daemon_not_running", "node is offline; start it explicitly")
     db = store.connect(home)
     try:
-        if op not in WRITES:
-            p = store.effective(db, home)
-            return mismatch(req, p) or dict(ok=True, result=read_op(db, home, op, args, p))
         req_id = identifier(req["req_id"])
         with store.transaction(db, True):
             replay = db.execute("SELECT response FROM requests WHERE req_id=?", (req_id,)).fetchone()

@@ -16,10 +16,7 @@ STEPS = {
                         ["codex", "plugin", "add", "gpu-turbo@gpu-turbo"]]),
     "agy": ("Antigravity", [["agy", "plugin", "install", str(PLUGIN)]]),
 }
-NOTES = {
-    "claude": "再把 Bash(gtb:*) 加进 Claude Code 的权限 allow 列表，否则 auto 模式下 gtb idle --ack 之类会被拦",
-    "codex": "首次在 Codex 里用到时，按提示信任 gpu-turbo 的 hooks；规则片段可并入 AGENTS.md：" + str(PLUGIN / "rules/AGENTS.md"),
-}
+NOTES = {}
 
 
 def ours(path):
@@ -28,6 +25,7 @@ def ours(path):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="gtb install")
+    parser.add_argument("--admin", action="store_true", help="另装节点管理命令 gtb-admin")
     parser.add_argument("--agent", choices=["claude", "codex", "agy", "all"], default="all")
     parser.add_argument("--apply", action="store_true", help="执行打印出的安装命令")
     parser.add_argument("--force", action="store_true", help="这份插件不在仓库检出目录里也照样安装")
@@ -40,13 +38,18 @@ def main(argv):
         return 1
     bindir = Path.home() / ".local/bin"
     launchers = [bindir / "gtb", bindir / "gpu-turbo"]
+    if args.admin:
+        launchers.append(bindir / "gtb-admin")
+        if not (PLUGIN / "bin/gtb-admin").is_file():
+            print("gtb install: missing gtb-admin launcher", file=sys.stderr)
+            return 1
     foreign = [str(path) for path in launchers if os.path.lexists(str(path)) and not ours(path)]
     if foreign:
         print("gtb install: 已存在且不是 gtb install 写的，不覆盖：%s" % ", ".join(foreign), file=sys.stderr)
         return 1
     bindir.mkdir(parents=True, exist_ok=True)
-    target = PLUGIN / "bin/gtb"  # gpu-turbo 也指向它：Codex 的插件缓存不复制 bin/gpu-turbo 这个软链
     for path in launchers:
+        target = PLUGIN / "bin" / ("gtb-admin" if path.name == "gtb-admin" else "gtb")
         path.write_text("#!/bin/sh\n%s\nexec %s \"$@\"\n" % (MARK, shlex.quote(str(target))))
         path.chmod(0o755)
         print("%s -> %s" % (path, target))

@@ -12,6 +12,7 @@ import time
 import zipfile
 
 from gpu_turbo import kernel
+from gpu_turbo.node import query
 from gpu_turbo.node.common import acquire
 from .local import Failure, digest, paths
 
@@ -93,6 +94,8 @@ def content_hash():
 
 
 class Transport:
+    REMOTE_OPS = frozenset(("meta", "probe", "doctor"))
+
     def __init__(self, config):
         self.config = config
 
@@ -135,13 +138,27 @@ class Transport:
         raise Unreachable(host + ": non-JSON response")
 
     def remote(self, host, op, *args, data=b""):
+        if op not in self.REMOTE_OPS:
+            raise Failure("unsupported remote operation", 2)
         script = Path(__file__).with_name("remote.py").read_text()
         return self.json(host, shlex.join(["python3", "-c", script, op, *args]), data,
                          slots=CONTROL if op == "meta" else READ)
 
     def rpc(self, host, req):
+        from gpu_turbo.node.rpc import ADMIN, WRITES
+
         slots = POLL if req["op"] in ("watch", "wait") else CONTROL if "req_id" in req else READ
-        reply = self.json(host, NODE + "rpc", json.dumps(req).encode(), slots=slots)
+        if req["op"] in query.READS:
+            # Never fall back to legacy node rpc: even a read used to start the daemon.
+            command = shlex.join(["python3", "-IBS", "-c", Path(query.__file__).read_text()])
+        elif req["op"] in WRITES and req["op"] not in ADMIN:
+            command = NODE + "rpc"
+        else:
+            raise Failure("unsupported RPC operation")
+        return self.exchange(host, command, req, slots)
+
+    def exchange(self, host, command, req, slots):
+        reply = self.json(host, command, json.dumps(req).encode(), slots=slots)
         if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
             raise Unreachable(host + ": invalid RPC response")
         if not reply["ok"]:
@@ -154,9 +171,6 @@ class Transport:
         if not isinstance(reply.get("result"), dict):
             raise Unreachable(host + ": invalid RPC result")
         return reply["result"]
-
-    def ensure(self, host):
-        self.shell(host, NODE + "ensure")
 
     def sync(self, host, root, variant, excludes):
         target, ssh = self.connection(host)

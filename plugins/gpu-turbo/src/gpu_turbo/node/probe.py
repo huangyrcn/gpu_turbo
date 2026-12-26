@@ -76,7 +76,7 @@ def waited_ticks(fields):
     return int(fields[13]) + int(fields[14])
 
 
-def cgroup_memory(pid):
+def cgroup_memory(pid, *, details=False):
     """Visible v2 bounds for new children of the daemon, including ancestor groups."""
     try:
         rows = (PROC / str(pid) / "cgroup").read_text().splitlines()
@@ -93,28 +93,38 @@ def cgroup_memory(pid):
         except (OSError, ValueError):  # Includes the literal 'max'.
             return None
 
-    def anon_and_shmem(group, current):
-        # File cache counts for immediate room. For later growth charge
-        # anonymous and shared memory, including processes outside GTB.
+    def usage(group, current):
+        """Bytes that later growth competes with, and clean file cache that the kernel drops on demand."""
+        # For later growth charge anonymous and shared memory, including processes outside GTB.
         try:
-            stats = dict(line.split() for line in (group / "memory.stat").read_bytes().splitlines())
-            anon, shared = int(stats[b"anon"]), int(stats[b"shmem"])
-            if min(anon, shared) >= 0:
-                return anon + shared
+            stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_bytes().splitlines())}
+            used = stats[b"anon"] + stats[b"shmem"]
         except (OSError, ValueError, KeyError):
-            pass
-        return current
+            return current, 0
+        # A long-lived container fills its limit with cache; like MemAvailable, do not call that used.
+        # Dirty pages must be written first, so they stay charged.
+        keys = (b"active_file", b"inactive_file", b"file_dirty", b"file_writeback")
+        if any(stats.get(k, -1) < 0 for k in keys):
+            return used, 0
+        clean = stats[b"active_file"] + stats[b"inactive_file"] - stats[b"file_dirty"] - stats[b"file_writeback"]
+        return used, max(0, clean)
 
     group = CGROUP / path.lstrip("/")
     limits, room, growth = [], [], []
+    binding = None
     while True:
         ceiling = min((v for v in (read(group, "high"), read(group, "max")) if v is not None), default=None)
         if ceiling is not None:
             limits.append(ceiling)
             current = read(group, "current")
+            used, cache = usage(group, current)
             if current is not None:
-                room.append(ceiling - current)
-            used = anon_and_shmem(group, current)
+                charged = max(0, current - cache)
+                headroom = ceiling - charged
+                if not room or headroom < min(room):
+                    binding = dict(group=group.name, limit_mib=ceiling // 1048576,
+                                   current_mib=current // 1048576, clean_cache_mib=(current - charged) // 1048576)
+                room.append(headroom)
             if used is not None:
                 growth.append(ceiling - used)
         if group == CGROUP:
@@ -125,6 +135,8 @@ def cgroup_memory(pid):
         result["cgroup_limit_mib"] = min(limits) // 1048576
     if room:
         result["cgroup_free_mib"] = min(room) // 1048576
+    if details and binding:
+        result["cgroup_room_detail"] = binding
     if growth:
         result["cgroup_growth_mib"] = min(growth) // 1048576
     return result
@@ -307,7 +319,7 @@ def sample(db, home, p, previous):
     # A fresh status RPC can run in a different login scope than the scheduler.
     daemon = excluded.difference(supervisors.values())
     if len(daemon) == 1:
-        raw["mem"].update(cgroup_memory(daemon.pop()))
+        raw["mem"].update(cgroup_memory(daemon.pop(), details=True))
     return raw, runs, excluded
 
 

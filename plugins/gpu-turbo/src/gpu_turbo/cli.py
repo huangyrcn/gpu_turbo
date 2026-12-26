@@ -13,7 +13,7 @@ import time
 import traceback
 
 from .controller import api, local, placement, watch
-from .controller.client import Client, pump_agent
+from .controller.client import Client
 from .controller.local import Failure, uid
 from .controller.transport import follow_requests, parallel
 from .kernel.lifecycle import FINISHED
@@ -57,15 +57,17 @@ def parser():
     p.add_argument("--json", action="store_true", help="输出一个 JSON 对象")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="op", required=True, metavar="COMMAND")
-    desc = dict(status="查看每张卡的租户和队列", capacity="查看项目空槽", submit="提交任务或数组",
+    desc = dict(capabilities="本机客户端的行为约定，不连接节点", why="解释指定任务的排队原因", pending="列出本机待确认的请求",
+                retry="只重新发送指定的原请求（可能包含一整批任务）", status="查看每张卡的租户和队列", capacity="查看项目空槽", submit="提交任务或数组",
                 run="运行任务，跟随日志和退出码", reserve="申请预留", exec="认领预留并运行命令",
                 wait="等待任务、事件或空槽", events="读取或重印会话事件", ps="列出任务", info="查看任务详情",
                 logs="读取运行日志", cancel="取消任务或批次", release="释放预留", idle="确认没有更多任务",
-                report="查看资源账本", sync="同步项目", pump="补投请求并刷新缓存", fleet="管理宿主机",
-                hook="运行平台 hook", install="安装平台入口")
+                report="查看资源账本", sync="同步项目", pump="刷新本地缓存，不补投", fleet="初始化客户端或诊断节点",
+                install="安装命令行入口")
     cmds = {k: sub.add_parser(k, help=v, description=v) for k, v in desc.items()}
     for q in cmds.values():
         q.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出一个 JSON 对象")
+    cmds["status"].add_argument("--cached", action="store_true", help="只看本地上次样本，不连接主机")
     for k in ("status", "sync"):
         cmds[k].add_argument("hosts", nargs="*")
     for k in ("submit", "run", "reserve"):
@@ -97,7 +99,9 @@ def parser():
             q.add_argument("-f", dest="file", metavar="JOBS.jsonl")
         if k != "reserve":
             q.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND")
-    for k in ("info", "logs", "release", "exec"):
+    cmds["pending"].add_argument("--project")
+    cmds["retry"].add_argument("request_id", metavar="REQUEST")
+    for k in ("info", "why", "logs", "release", "exec"):
         cmds[k].add_argument("id")
     cmds["exec"].add_argument("--detach", action="store_true")
     cmds["exec"].add_argument("command", nargs=argparse.REMAINDER)
@@ -117,17 +121,7 @@ def parser():
     cmds["report"].add_argument("--by", choices=["project", "host", "gpu"], default="project")
     f = cmds["fleet"].add_subparsers(dest="action", required=True)
     f.add_parser("init")
-    deploy = f.add_parser("deploy")
-    deploy.add_argument("hosts", nargs="*")
-    deploy.add_argument("--no-autostart", action="store_true")
     f.add_parser("doctor").add_argument("hosts", nargs="*")
-    auto = f.add_parser("autostart")
-    auto.add_argument("mode", choices=["on", "off"])
-    auto.add_argument("hosts", nargs="*")
-    f.add_parser("pump-agent").add_argument("mode", choices=["on", "off"])
-    un = f.add_parser("uninstall")
-    un.add_argument("host")
-    un.add_argument("--force", action="store_true")
     for q in f.choices.values():
         q.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     return p
@@ -304,7 +298,7 @@ def follow(client, jid, h, tail, streaming, follow_mode, run_mode=False, run_id=
                 result.update(run_id=run_id, state=run["state"], exit_code=code)
                 return result, (128 - code if code < 0 else code) if code is not None else CODES.get(run["state"], 1)
             return result, exitcode(item)
-        api.background_pump(local.cache(), 20)
+        require_remote(h, item["job"])
         time.sleep(1)
 
 
@@ -312,23 +306,13 @@ def fleet_cmd(a, client):
     op = a.action
     if op == "init":
         return dict(config=str(local.paths()[0])), 0
-    if op == "pump-agent":
-        return pump_agent(a.mode == "on"), 0
-    # Another controller maintains the shared node program and crontab.
-    if op in ("deploy", "autostart", "uninstall") and os.environ.get("GTB_ALLOW_FLEET_ADMIN") != "1":
-        raise Failure("gtb fleet " + op + " 已在本机禁用：节点由另一位部署者维护；确需执行时设 GTB_ALLOW_FLEET_ADMIN=1")
-    if op == "uninstall":
-        client.select([a.host])
-        return client.uninstall(a.host, a.force), 0
-    hosts = client.select(a.hosts)
-    if op == "doctor":
-        checks = parallel(hosts, client.doctor)
-        return dict(hosts=checks), 0 if all(r.get("ok") for r in checks.values()) else 125
-    if op == "deploy":
-        results = parallel(hosts, lambda h: client.deploy(h, not a.no_autostart))
-    else:
-        results = parallel(hosts, lambda h: client.transport.remote(h, "cron", a.mode))
-    return dict(hosts=results), 125 if any(isinstance(r, dict) and "unreachable" in r for r in results.values()) else 0
+    checks = parallel(client.select(a.hosts), client.doctor)
+    return dict(hosts=checks), 0 if all(r.get("ok") for r in checks.values()) else 125
+
+
+def require_remote(host, job):
+    if host is None and job["state"] in ("held", "undelivered"):
+        raise Failure("任务尚未确认送达。请先核对 gtb pending 中的原请求 " + job.get("request_id", job["id"]))
 
 
 def wait_ids(a, client):
@@ -347,14 +331,11 @@ def wait_ids(a, client):
                     item["job"] = dict(j, was=original)
                 items.append(item)
                 break
+            require_remote(h, j)
             while True:
-                api.background_pump(local.cache(), 20)
                 remaining = 20 if end is None else min(20, end - time.monotonic())
                 if remaining <= 0:
                     return dict(jobs=[x["job"] for x in items], timed_out=True), 124
-                if h is None:
-                    time.sleep(min(1, remaining))
-                    break
                 # Quiet intervals need only the shared watch, not another
                 # info RPC per job. Resolve moves and final outcomes normally.
                 changed = watch.ready(client, h, dict(id=jid, states=states + ["moved"]), remaining)
@@ -413,8 +394,11 @@ def ps_cmd(a, client, ctx):
     rows = {j["id"]: j for r in pages.values() for j in r.get("jobs", [])}
     local.job_index(list(rows.values()))
     for jid, job in client.local_jobs().items():
-        if jid not in rows or (job["state"] == "undelivered" and not job.get("prev")):
+        if jid not in rows:
             rows[jid] = job
+        elif job.get("request_id"):
+            # An unacknowledged submission can already be running.
+            rows[jid] = dict(rows[jid], pending_request=job["request_id"])
     current, past = [], []
     for j in rows.values():
         if "project" in filters and j["project"] != filters["project"]:
@@ -425,17 +409,27 @@ def ps_cmd(a, client, ctx):
 
 
 def cancel_cmd(a, client, sid):
-    cancelled, was = [], {}
+    cancelled, was, errors = [], {}, {}
     for jid, _ in client.targets(a.ids):
         current = jid
-        if not client.cancel_pending(jid, sid):
-            host, item = client.info(jid)
-            if host is not None:
-                current, = client.write(host, "cancel", id=item["job"]["id"], requested_by=sid)["ids"]
+        try:
+            if not client.cancel_pending(jid, sid):
+                host, item = client.info(jid)
+                if host is not None:
+                    current, = client.write(host, "cancel", id=item["job"]["id"], requested_by=sid)["ids"]
+        except Failure as exc:
+            errors[jid] = str(exc)
+            continue
         cancelled.append(current)
         if current != jid:
             was[current] = jid
-    return dict(ids=list(dict.fromkeys(cancelled)), **(dict(was=was) if was else {})), 0
+    out = dict(ids=list(dict.fromkeys(cancelled)))
+    if was:
+        out["was"] = was
+    if errors:
+        out["errors"] = errors
+        out["error"] = ", ".join("%s: %s" % pair for pair in errors.items())
+    return out, 125 if errors else 0
 
 
 def job_cmd(a, client, sid):
@@ -508,6 +502,22 @@ def dispatch(a, client, ctx):
     op, sid = a.op, ctx["session"]
     if op == "fleet":
         return fleet_cmd(a, client)
+    if op == "why":
+        from .controller.explain import explain
+        return explain(client, a.id), 0
+    if op == "pending":
+        rows = client.pending_summary()
+        if a.project:
+            rows = [row for row in rows if a.project in row["projects"]]
+        return dict(requests=rows), 0
+    if op == "retry":
+        out = client.retry(a.request_id)
+        return out, 0 if out["state"] == "delivered" else 125
+    if op == "status" and a.cached:
+        cache = local.cache()
+        hosts = {h: cache["hosts"].get(h, dict(unreachable="no local sample"))
+                 for h in client.select(a.hosts)}
+        return dict(hosts=hosts, source="cache", received={h: cache["received"].get(h) for h in hosts}), 0
     if op in ("status", "capacity"):
         snaps = client.snapshots(client.select(a.hosts) if op == "status" else client.hosts)
         local.job_index([j for snap in snaps.values() for j in snap.get("jobs", [])])
@@ -544,8 +554,10 @@ def dispatch(a, client, ctx):
         return dict(ack=True), 0
     if op == "report":
         return report_cmd(a, client)
-    client.pump()
-    return dict(pumped=True), 0
+    if op == "pump":
+        client.pump()
+        return dict(refreshed=True), 0
+    raise Failure("unsupported operation", 2)
 
 
 def event_output(state, pages, show_all):
@@ -622,8 +634,9 @@ def _main(argv, following):
     if argv[:1] == ["--json"] and argv[1:2] in (["hook"], ["install"]):
         argv = argv[1:]
     if argv[:1] == ["hook"]:
-        from . import agent_hooks
-        return agent_hooks.main(argv[1:])
+        # Old plugin manifests may still invoke this. Do not inject prompts,
+        # consume events, block the user or start a process.
+        return 0
     if argv[:1] == ["install"]:
         from . import install
         return install.main(argv[1:])
@@ -632,6 +645,15 @@ def _main(argv, following):
     p = parser()
     try:
         a = p.parse_args(argv)
+        if a.op == "capabilities":
+            # This must work from an unconfigured workspace without touching SSH,
+            # the local controller directory or any pending request.
+            capabilities = dict(version=VERSION, protocol=1, query_starts_daemon=False,
+                                auto_deploy=False, auto_push_policy=False, auto_retry_outbox=False,
+                                auto_migrate=False, agent_hooks=False, retry_scope="one_request",
+                                admin_cli="gtb-admin")
+            print(json.dumps(capabilities, indent=None if a.json else 2))
+            return 0
         if a.op == "exec":
             prefix = len(argv) - len(a.command)
             while prefix < split and a.command[:1] in (["--detach"], ["--json"]):
@@ -648,10 +670,9 @@ def _main(argv, following):
         with local.session(ctx["session"]) as state:
             state.update(agent=ctx["owner"]["agent"], cwd=ctx["cwd"], project=project, last_used=time.time())
         out, code = dispatch(a, client, ctx)
-        if a.op not in ("pump", "wait", "fleet"):
-            api.background_pump(local.cache(), 20)
         timeout_text = not as_json and code == 124 and (out.get("timed_out") or out.get("events") == [])
-        if a.op in FOOTER and not (a.op == "wait" and ("message" in out or timeout_text)):
+        if (a.op in FOOTER and out.get("source") != "cache"
+                and not (a.op == "wait" and ("message" in out or timeout_text))):
             if a.op == "capacity":
                 idle = out
             else:

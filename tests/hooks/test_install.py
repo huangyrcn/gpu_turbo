@@ -52,9 +52,17 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(os.access(str(path), os.X_OK))
             self.assertIn('exec %s "$@"' % shlex.quote(str(install.PLUGIN / "bin/gtb")), path.read_text())
         for line in ("claude plugin marketplace add %s" % install.REPO, "claude plugin install gpu-turbo@gpu-turbo",
-                     "codex plugin add gpu-turbo@gpu-turbo", "agy plugin install %s" % install.PLUGIN, "Bash(gtb:*)"):
+                     "codex plugin add gpu-turbo@gpu-turbo", "agy plugin install %s" % install.PLUGIN):
             self.assertIn(line, out)
         self.assertEqual(self.calls, [])
+
+    def test_admin_is_opt_in(self):
+        self.assertEqual(self.run_install()[0], 0)
+        admin = self.bindir / "gtb-admin"
+        self.assertFalse(admin.exists())
+        self.assertEqual(self.run_install("--admin")[0], 0)
+        self.assertTrue(os.access(admin, os.X_OK))
+        self.assertIn("bin/gtb-admin", admin.read_text())
 
     def test_apply_runs_the_printed_commands(self):
         code, out, _ = self.run_install("--agent", "agy", "--apply")

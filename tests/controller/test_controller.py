@@ -15,6 +15,7 @@ from unittest.mock import patch
 from gpu_turbo import cli
 from gpu_turbo.controller import api, local
 from gpu_turbo.controller.client import Client
+from gpu_turbo.controller.admin import AdminClient
 from gpu_turbo.controller.transport import RPCError, Transport, Unreachable, content_hash
 from gpu_turbo.node.common import VERSION, atomic, policy, policy_hash
 from gpu_turbo.node.rpc import normalize
@@ -50,12 +51,15 @@ class Hosts:
     def ensure(self, h):
         self.calls.append((h, "ensure"))
 
+    def admin(self, h, req):
+        return self.rpc(h, req)
+
     def rpc(self, h, req):
         op, args = req["op"], req["args"]
         self.calls.append((h, op))
         sim = self.sims[h]
-        if req["v"] != self.protocol or (op == "status" and
-                tuple(map(int, self.versions[h].split("."))) < tuple(map(int, VERSION.split(".")))):
+        if req["v"] != self.protocol or (op in ("submit", "exec", "release", "cancel") and
+                tuple(map(int, self.versions[h].split("."))) < tuple(map(int, req["client"]["version"].split(".")))):
             raise RPCError(dict(code="version_mismatch", message="versions"))
         if "policy_hash" in req["client"] and req["client"]["policy_hash"] != policy_hash(sim.policy):
             raise RPCError(dict(code="policy_mismatch", message="policy"))
@@ -138,6 +142,7 @@ class ControllerFixture(unittest.TestCase):
         atomic(local.paths()[0], cfg)
         self.t = self.transport(cfg)
         self.client = Client(cfg, self.t)
+        self.admin = AdminClient(cfg, self.t)
         for entry in (cli, api):
             p = patch.object(entry, "Client", return_value=self.client)
             p.start()
@@ -166,9 +171,14 @@ class Controller(ControllerFixture):
         error = self.call("submit", "--", "true", code=125)
         self.assertIn("已记入 outbox，不要重新提交", error["error"])
         j, = self.call("ps")["jobs"]
-        self.assertEqual(j["state"], "undelivered")
-        self.assertEqual(self.client.pending()[0][1]["host"], j["host"])
+        self.assertEqual(j["state"], "queued")
+        row, = self.call("pending")["requests"]
+        self.assertEqual(j["pending_request"], row["request"])
+        self.assertEqual(self.call("info", j["id"])["pending_request"], row["request"])
+        self.assertEqual(row["host"], j["host"])
         self.pump()
+        self.assertEqual(self.call("pending")["requests"], [row])
+        self.call("retry", row["request"])
         self.assertEqual(self.client.pending(), [])
         self.assertEqual([(h, list(s.jobs)) for h, s in self.t.sims.items() if s.jobs], [(j["host"], [j["id"]])])
         self.assertEqual([h for h, op in self.t.calls if op == "submit"], [j["host"]] * 2)
@@ -192,11 +202,11 @@ class Controller(ControllerFixture):
         self.t.versions["a"] = "0.0.9"
         self.client.metadata.clear()
         with self.assertRaisesRegex(RPCError, "不自动部署"):
-            self.client.status("a")
+            self.client.invoke("a", self.client.request("a", "cancel", dict(id="x"), True))
         self.assertEqual(self.t.versions["a"], "0.0.9")
         self.assertNotIn(("a", "upload"), self.t.calls)
         # Only an explicit administrative deployment may replace an old node.
-        self.client.deploy("a", False)
+        self.admin.deploy("a", False)
         ops = [op for h, op in self.t.calls if h == "a"]
         self.assertEqual(ops.count("upload"), 1)
         self.assertLess(ops.index("shutdown"), ops.index("ensure"))
@@ -205,8 +215,9 @@ class Controller(ControllerFixture):
         self.client.status("a")
         self.t.sims["a"].policy = dict(self.t.sims["a"].policy, cpu_reserve=11)
         self.t.calls.clear()
+        self.client.status("a")  # A policy change must not prevent diagnosis.
         with patch("time.sleep") as wait, self.assertRaises(RPCError) as raised:
-            self.client.status("a")
+            self.client.invoke("a", self.client.request("a", "cancel", dict(id="x"), True))
         self.assertEqual(raised.exception.kind, "policy_mismatch")
         self.assertEqual(wait.call_count, len(self.client.POLICY_RETRY_S))
         self.assertEqual(self.t.sims["a"].policy["cpu_reserve"], 11)
@@ -221,17 +232,17 @@ class Controller(ControllerFixture):
         self.client.status("a")
         # Same version, different content: never redeployed implicitly (DESIGN 8.3).
         self.assertEqual(self.t.hashes["a"], "different content")
-        self.assertTrue(self.client.deploy("a", False)["uploaded"])
+        self.assertTrue(self.admin.deploy("a", False)["uploaded"])
         self.assertEqual(self.t.hashes["a"], content_hash())
         old = self.client.request("a", "status", {})
         old["client"]["content_hash"] = "hash from queued request"
         self.assertEqual(self.client.invoke("a", old)["host"], "a")
         self.t.versions["a"] = "0.12.0"
         self.client.metadata.clear()
-        self.assertFalse(self.client.deploy("a", False)["uploaded"])
+        self.assertFalse(self.admin.deploy("a", False)["uploaded"])
         self.t.protocol = 2
-        with self.assertRaisesRegex(local.Failure, "请升级 gtb"):
-            self.client.deploy("a", False)
+        with self.assertRaisesRegex(RPCError, "不自动部署"):
+            self.admin.deploy("a", False)
 
     def test_c4_capacity_and_ack(self):
         self.profile({"a": {"cwd": "/a"}})
@@ -307,13 +318,12 @@ class Controller(ControllerFixture):
         cached = local.cache()
         cached["ts"] = time.time() - 61
         local.save_cache(cached)
-        with patch.object(api.subprocess, "Popen") as spawn:
+        with patch.object(subprocess, "Popen") as spawn:
             start = time.monotonic()
             self.assertEqual(api.capacity("p")["project"], "p")
             api.has_active_jobs("s")
             self.assertLess(time.monotonic() - start, 1)
-            spawn.assert_called_once()
-            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            spawn.assert_not_called()
 
     def test_c7_output(self):
         self.assertTrue(self.call("status")["idle"]["slots"])
@@ -337,10 +347,13 @@ class Controller(ControllerFixture):
         self.t.sims["b"].jobs[parent]["state"] = "running"
         self.t.move_at_submit = parent, "a", jobs[1]["id"]
         redirected = self.call("submit", "--after", parent, "--", "racing child")["jobs"][0]
-        self.assertEqual(redirected["host"], "a")
-        self.assertEqual(self.t.sims["a"].jobs[redirected["id"]]["after"], [jobs[1]["id"]])
+        self.assertIsNone(redirected["host"])
+        self.assertEqual(redirected["state"], "held")
+        self.assertNotIn(redirected["id"], self.t.sims["a"].jobs)
+        self.assertEqual(self.client.local_jobs()[redirected["id"]]["after"], [jobs[1]["id"]])
+        self.assertIn("request_id", redirected)
 
-    def test_stop_hook_blocks_once_with_real_api(self):
+    def test_retired_stop_hook_never_blocks(self):
         jid = self.call("reserve", "-H", "a")["jobs"][0]["id"]
         granted = time.time()
         self.t.sims["a"].jobs[jid].update(state="granted", gpus=[0], granted_at=granted, claim_ttl_s=30)
@@ -351,11 +364,8 @@ class Controller(ControllerFixture):
             return subprocess.run([str(gtb), "hook", "--host", "claude", "Stop"], check=True,
                                   input=json.dumps(dict(session_id="s", cwd=str(self.dir))),
                                   capture_output=True, text=True).stdout
-        first = json.loads(stop())
-        self.assertEqual(first["decision"], "block")
-        self.assertIn(jid, first["reason"])
         self.assertEqual(stop(), "")
-        self.assertEqual(api.session_state("s")["stop_nudged"]["grant"], jid)
+        self.assertFalse(api.session_state("s").get("stop_nudged"))
 
     def test_wait_takes_over_hook_without_consuming_events(self):
         self.assertTrue(api.register_waiter("s", "stop-hook"))

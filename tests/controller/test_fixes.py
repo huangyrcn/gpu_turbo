@@ -117,6 +117,8 @@ class ControllerFixes(ControllerFixture):
                               for j in entry[1]["request"]["args"]["jobs"]])
         with patch.object(self.t, "rpc", side_effect=lambda h, r: rejected if r["op"] == "submit" else rpc(h, r)):
             self.pump()
+            self.assertEqual(self.client.pending(), [entry])
+            self.client.retry(entry[1]["request"]["req_id"])
         self.assertEqual(self.client.pending(), [])
         rows = [j for j in self.call("ps", "--history")["jobs"] if j["state"] == "rejected"]
         self.assertEqual(len(rows), 2)
@@ -132,6 +134,10 @@ class ControllerFixes(ControllerFixture):
         for j in jobs:
             self.t.sims[j["host"]].jobs[j["id"]]["state"] = "succeeded"
         self.pump()
+        self.assertEqual(set(self.client.local_jobs()), {first, second})
+        for jid in (first, second):
+            self.client.retry(self.client.local_jobs()[jid]["request_id"])
+            self.assertNotIn(jid, self.client.local_jobs())
         self.assertFalse(self.client.pending())
         for jid in (first, second):
             self.assertEqual(self.client.info(jid)[1]["job"]["after"], [])
@@ -139,6 +145,8 @@ class ControllerFixes(ControllerFixture):
         j = jobs[0]
         self.t.sims[j["host"]].jobs[j["id"]]["state"] = "failed"
         self.pump()
+        self.assertEqual(self.client.local_jobs()[child]["state"], "held")
+        self.client.retry(self.client.local_jobs()[child]["request_id"])
         self.assertIn("dep_failed", self.call("events", as_json=False))
         self.assertEqual(self.client.info(child)[1]["job"]["state"], "cancelled")
 

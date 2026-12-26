@@ -1,15 +1,13 @@
 import os
 from pathlib import Path
-import plistlib
-import subprocess
-import sys
 import time
 
 from gpu_turbo.kernel.lifecycle import UNSUCCESSFUL
+from gpu_turbo.node.query import READS
 from gpu_turbo.node.common import VERSION, atomic, check, policy, policy_hash, read_json
-from . import local, migration, placement
+from . import local, placement
 from .local import Failure, lock, paths, uid
-from .transport import RPCError, Transport, Unreachable, archive, content_hash, parallel, probe
+from .transport import RPCError, Transport, Unreachable, content_hash, parallel
 
 
 REPLAYABLE = {"submit", "exec", "cancel", "release", "migrate_done"}
@@ -26,6 +24,7 @@ class Client:
         self.hosts = list(self.config["hosts"])
         self.metadata = {}
         self.node_hashes = {}
+        self.hellos = {}
         self.outbox = paths()[1] / "outbox"
 
     def select(self, names):
@@ -41,10 +40,24 @@ class Client:
     def policy(self, h):
         return policy(Path(self.meta(h)["home"]) / ".local/state/gpu-turbo", local.overrides(self.config, h))
 
+    def capabilities(self, h):
+        if h not in self.hellos:
+            hello = self.transport.rpc(h, dict(v=1, op="hello", args={}, client=dict(version=VERSION)))
+            if hello.get("v") != 1:
+                raise RPCError(dict(code="version_mismatch", message=h + ": incompatible node protocol"))
+            self.hellos[h] = hello
+        return self.hellos[h]
+
     def request(self, h, op, args, write=False):
         req = dict(v=1, op=op, args=args, client=dict(version=VERSION, content_hash=content_hash()))
-        if op not in ("set_policy", "shutdown", "hello"):
-            req["client"]["policy_hash"] = policy_hash(self.policy(h))
+        if write and op not in ("set_policy", "shutdown"):
+            # New nodes own the policy. Legacy nodes retain the original pin,
+            # including the memory-limit exception, until an explicit upgrade.
+            installed = self.meta(h)["version"]
+            if not installed:
+                raise Unreachable(h + ": node package is not installed")
+            if version(installed) < (0, 3, 0) or "node_policy" not in self.capabilities(h).get("capabilities", []):
+                req["client"]["policy_hash"] = policy_hash(self.policy(h))
         if write:
             req["req_id"] = uid("r")
         return req
@@ -81,7 +94,16 @@ class Client:
         return result
 
     def invoke(self, h, req):
-        req = dict(req, client=dict(req["client"], version=VERSION, content_hash=content_hash()))
+        if req["op"] in ("set_policy", "shutdown"):
+            raise Failure("management operation refused by the experiment client", 2)
+        client = dict(req["client"], version=VERSION, content_hash=content_hash())
+        if "req_id" in req and self.meta(h)["version"] == "0.2.25":
+            # This specific node release compares the v1 payload revision numerically.
+            # No new verbs or resource fields may be routed through this adapter.
+            if req["op"] not in REPLAYABLE:
+                raise Failure("operation not supported by legacy node", 2)
+            client.update(version="0.2.25", build_version=VERSION)
+        req = dict(req, client=client)
         for wait in self.POLICY_RETRY_S + (None,):
             try:
                 return self.rpc(h, req)
@@ -99,9 +121,13 @@ class Client:
                 time.sleep(wait)
 
     def read(self, h, op, **args):
+        if op not in READS:
+            raise Failure("not a query", 2)
         return self.invoke(h, self.request(h, op, args))
 
     def enqueue(self, h, op, routing=None, req_id=None, outbox_key=None, **args):
+        if op not in REPLAYABLE:
+            raise Failure("not a replayable operation", 2)
         req = self.request(h, op, args, True)
         if req_id is not None:
             req["req_id"] = req_id
@@ -168,15 +194,14 @@ class Client:
             atomic(path, record)
         return record
 
-    def deliver(self, entry, snapshots=None, parents=None):
+    def deliver(self, entry, snapshots=None, parents=None, *, replay=False):
         path, record = entry
         if record.get("state") == "held":
             record = self.advance_held(path, record, snapshots, parents)
             if record is None:
                 return
         if record["request"]["op"] not in REPLAYABLE:
-            self.forget(path)
-            return
+            raise Failure("not a replayable request")
         try:
             result = self.invoke(record["host"], record["request"])
         except (Unreachable, RPCError) as exc:
@@ -185,23 +210,24 @@ class Client:
                     for job in record["request"]["args"]["jobs"]:
                         if not job.get("prev"):
                             local.outcomes(job, record["host"], "rejected", str(exc))
-                elif snapshots is not None and record["request"]["op"] in ("exec", "cancel", "release"):
+                elif replay and record["request"]["op"] in ("exec", "cancel", "release"):
                     req = record["request"]
                     jid = req["args"].get("id")
-                    job = next((j for j in snapshots[record["host"]].get("jobs", []) if j["id"] == jid), {})
+                    cached = local.cache()["hosts"].get(record["host"], {})
+                    job = next((j for j in cached.get("jobs", []) if j["id"] == jid), {})
                     sid = record.get("session") or job.get("session") or local.identity(os.getcwd())[1]
                     event = dict(kind="request.rejected", host=record["host"], session=sid, job=jid,
                                  project=job.get("project"), group=job.get("group"), data=dict(op=req["op"], reason=str(exc)))
                     local.rejected_request(req["req_id"], event)
                 self.forget(path)
                 raise
-            message = str(exc) + "；已记入 outbox，不要重新提交"
+            message = str(exc) + "；已记入 outbox，不要重新提交。核对 gtb pending 中的请求 " + record["request"]["req_id"]
             if isinstance(exc, RPCError):
                 raise RPCError(dict(code=exc.kind, message=message)) from exc
             raise Unreachable(message) from exc
         for j in result.pop("redirects", []):
             if j["state"] == "migrating":
-                migration.finish(self, record["host"], j)
+                raise Failure("cancellation pending: migration in progress for " + j["id"])
             current, = self.write(j["to"], "cancel", id=j["successor"],
                                   requested_by=record["request"]["args"].get("requested_by"))["ids"]
             local.replace_jobs(j["session"], {j["id"]}, current)
@@ -211,7 +237,6 @@ class Client:
         op = record["request"]["op"]
         if op in ("cancel", "release"):
             local.finish_cached_jobs(record["host"], result["ids"], "cancelled" if op == "cancel" else "released")
-        forwards = []
         if record["request"]["op"] == "submit":
             specs = record["request"]["args"]["jobs"]
             if ({j["id"] for j in specs} != {j.get("id") for j in result.get("jobs", [])} or
@@ -222,9 +247,7 @@ class Client:
             for item in result["jobs"]:
                 spec = by_id[item["id"]]
                 if item["status"] == "rejected" and "successor" in item:
-                    follow = self.redirect(record, spec, item, snapshots)
-                    if follow is not None:
-                        forwards.append((item, follow))
+                    self.hold_redirect(record, spec, item)
                     continue
                 if item["status"] == "rejected":
                     if not spec.get("prev"):
@@ -246,16 +269,14 @@ class Client:
                     if snap.get("deployed") and not any(j["id"] == spec["id"] for j in snap["jobs"]):
                         snap["jobs"].append(placement.simulation(spec, snap, time.time()))
         self.forget(path)
-        # Transfer ownership before sending to a new host. A crash leaves the follow-up in the outbox.
-        for item, entry in forwards:
-            reply, = self.deliver(entry, snapshots)["jobs"]
-            item.update(reply)
         return result
 
-    def redirect(self, record, spec, item, snapshots):
+    def hold_redirect(self, record, spec, item):
+        # A changed dependency is not permission to deliver to a different host.
+        # Persist the replacement before removing the original request.
         routing = record["routing"]
         variants = routing["variants"][spec["id"]]
-        after, locations = [], set()
+        after = []
         for dep in spec["after"]:
             key, host = dep, record["host"]
             if item["reason"] == "dependency " + dep + " is moved":
@@ -268,34 +289,17 @@ class Client:
                     key = item["successor"]
                 host = None
             after.append(key)
-            locations.add(host)
         new = dict(spec, variants=variants, after=after)
         rid = uid("r", [record["request"]["req_id"], spec["id"], after])
-        dest = next(iter(locations)) if len(locations) == 1 else None
-        if dest in variants:
-            snap = snapshots[dest] if snapshots is not None else parallel([dest], self.status)[dest]
-            if placement.can_follow(new, snap):
-                new["variants"] = {dest: variants[dest]}
-                if routing["sync"] or spec["id"] in routing.get("sync_ids", []):
-                    self.transport.sync(dest, routing["root"], variants[dest], routing["exclude"])
-                entry = self.enqueue(dest, "submit", routing=routing, req_id=rid, jobs=[new])
-                item.clear()
-                item.update(host=dest)
-                return entry
         self.hold(new, rid)
         item.clear()
-        item.update(id=spec["id"], status="held", host=None)
+        item.update(id=spec["id"], status="held", host=None, request_id=rid)
 
     def dependency(self, jid, preferred=None):
         host, item = self.info(jid, preferred, dependency=True)
         job = item["job"]
         if job["state"] == "migrating" and host is not None:
-            try:
-                migration.finish(self, host, job)
-                return self.dependency(job["successor"], job["to"])
-            except Unreachable:
-                local.job_index([dict(id=job["successor"], host=job["to"])])
-                return None, dict(job, id=job["successor"])
+            raise Failure("dependency migration in progress: " + jid)
         return host, job
 
     def forget(self, path):
@@ -311,19 +315,59 @@ class Client:
         with lock(self.outbox / ".lock"):
             return [(p, read_json(p)) for p in sorted(self.outbox.glob("*.json"))]
 
+    def pending_summary(self):
+        """Describe scope before retrying. Never print commands, credentials or environment."""
+        rows = []
+        for _, record in self.pending():
+            req = record["request"]
+            jobs = req["args"].get("jobs", [])
+            rows.append(dict(request=req["req_id"], op=req["op"], host=record["host"],
+                             state=record.get("state", "undelivered"),
+                             projects=sorted({j["project"] for j in jobs}),
+                             jobs=[j["id"] for j in jobs] or [req["args"].get("id")],
+                             replayable=req["op"] in REPLAYABLE))
+        return rows
+
+    def retry(self, rid):
+        # Look up by the persisted ID, never by a user-provided pathname. Withdrawal
+        # can change the ID of the remaining batch while keeping the same file.
+        with lock(paths()[1] / "pump.lock"):
+            matches = [entry for entry in self.pending() if entry[1]["request"]["req_id"] == rid]
+            if len(matches) != 1:
+                raise Failure("expected exactly one pending request: " + rid, 2)
+            path, record = matches[0]
+            h, req = record["host"], record["request"]
+            if req["op"] not in REPLAYABLE:
+                raise Failure("refusing to replay a management request")
+            if h is not None and h not in self.hosts:
+                raise Failure("host no longer configured: " + h)
+            if record.get("state") == "held":
+                spec, = req["args"]["jobs"]
+                snapshots = self.snapshots([k for k in spec["variants"] if k in self.hosts])
+                result = self.deliver((path, record), snapshots)
+            else:
+                result = self.deliver((path, record), replay=True)
+            if result is None:
+                return dict(request=rid, state="held" if path.exists() else "not_submitted")
+            states = {row["status"] for row in result.get("jobs", [])}
+            state = "held" if "held" in states else "rejected" if "rejected" in states else "delivered"
+            return dict(request=rid, state=state, result=result)
+
     def hold(self, spec, rid=None):
         rid = rid or uid("r")
         record = dict(host=None, state="held", request=dict(req_id=rid, op="submit", args=dict(jobs=[spec])))
         local.job_index([spec])
         with lock(self.outbox / ".lock"):
             atomic(self.outbox / (rid + ".json"), record)
+        return rid
 
     def local_jobs(self):
         rows = {k: dict(v["job"], ended_at=v["event"]["ts"]) for k, v in local.outcomes().items()}
         for _, record in self.pending():
             if record["request"]["op"] == "submit":
                 for j in record["request"]["args"]["jobs"]:
-                    rows[j["id"]] = dict(j, host=record["host"], state=record.get("state", "undelivered"))
+                    rows[j["id"]] = dict(j, host=record["host"], request_id=record["request"]["req_id"],
+                                         state=record.get("state", "undelivered"))
         return rows
 
     def cancel_pending(self, jid, sid):
@@ -352,10 +396,7 @@ class Client:
                     else:
                         path.unlink(missing_ok=True)
                 if host is not None:
-                    try:
-                        self.deliver(cancel)
-                    except Unreachable as exc:
-                        print(str(exc), file=sys.stderr)
+                    self.deliver(cancel)
                 return True
         return False
 
@@ -391,55 +432,14 @@ class Client:
             resolved[job["id"]] = host, job
         return resolved
 
-    def push_policy(self, h):
-        return self.write(h, "set_policy", policy=self.policy(h))
-
-    def deploy(self, h, autostart=True, explicit=True):
-        t = self.transport
-        meta = t.remote(h, "meta")
-        self.metadata[h] = meta
-        current = meta["version"]
-        uploaded = False
-        if (current is None or version(current) < version(VERSION) or
-                explicit and version(current) == version(VERSION)) and meta["content_hash"] != content_hash():
-            mode = [] if explicit else ["automatic"]
-            uploaded = t.remote(h, "upload", VERSION, content_hash(), *mode, data=archive())
-            self.metadata.pop(h, None)
-        try:
-            hello = t.rpc(h, self.request(h, "hello", {}))
-        except RPCError as exc:
-            if exc.kind == "version_mismatch":
-                raise Failure("请升级 gtb") from exc
-            raise
-        if hello["v"] != 1:
-            raise Failure("请升级 gtb")
-        changed = hello["policy_hash"] != policy_hash(self.policy(h))
-        if changed:
-            self.push_policy(h)
-        if uploaded and meta["content_hash"]:
-            self.stop(h)
-        t.ensure(h)
-        if autostart:
-            t.remote(h, "cron", "on")
-        return dict(version=self.meta(h)["version"], uploaded=uploaded, policy_changed=changed)
-
-    def stop(self, h):
-        self.write(h, "shutdown")
-        self.transport.remote(h, "stopped")
-
-    def uninstall(self, h, force):
-        if self.read(h, "list")["jobs"] and not force:
-            raise Failure(h + " has active jobs")
-        self.transport.remote(h, "cron", "off")
-        self.transport.remote(h, "uninstall")
-        self.metadata.pop(h)
-        return dict(uninstalled=True)
-
     def doctor(self, h):
         p = self.policy(h)
         checks = self.transport.remote(h, "doctor")
-        live = checks["daemon"] and self.read(h, "hello")["policy_hash"]
-        checks["policy_hash"] = bool(live and (live == policy_hash(p) or live == self.node_policy_hash(h)))
+        hello = self.read(h, "hello") if checks["daemon"] else {}
+        live = hello.get("policy_hash")
+        checks["capabilities"] = hello.get("capabilities", [])
+        checks["node_policy"] = "node_policy" in checks["capabilities"]
+        checks["policy_hash"] = bool(live and (checks["node_policy"] or live == policy_hash(p) or live == self.node_policy_hash(h)))
         accel = p.get("accelerator", "auto")
         if accel == "npu":
             smi_ok = bool(checks.get("npu_smi"))
@@ -448,7 +448,7 @@ class Client:
         else:
             smi_ok = bool(checks.get("nvidia_smi") or checks.get("npu_smi"))
         checks["ok"] = all(checks[k] for k in ("ssh", "flock", "daemon", "crontab", "policy_hash")) and smi_ok
-        checks["ok"] &= checks["python"] >= [3, 8] and checks["version"] == VERSION
+        checks["ok"] &= checks["python"] >= [3, 8] and hello.get("v") == 1
         is_npu = (accel == "npu") or (accel == "auto" and bool(checks.get("npu_smi")) and not bool(checks.get("nvidia_smi")))
         if p.get("mps") and not is_npu:
             checks["ok"] &= checks.get("mps_control", False)
@@ -457,11 +457,11 @@ class Client:
 
     def build_warning(self, h, meta, result):
         if meta["version"] == VERSION and meta["content_hash"] != content_hash():
-            result["warning"] = "版本相同，宿主机代码内容不同。只有在你刚修改了 gpu-turbo 自身代码时才需要 gtb fleet deploy " + h
+            result["warning"] = "版本相同，宿主机代码内容不同。请联系管理员核对节点包 " + h
 
     def status(self, h):
         if self.meta(h)["version"] is None:
-            return probe(self.transport, h, self.policy(h))
+            raise Unreachable(h + ": node package is not installed")
         result = dict(self.read(h, "status"), deployed=True)
         self.build_warning(h, self.meta(h), result)
         return result
@@ -493,7 +493,7 @@ class Client:
     def deployed(self, h, op, **args):
         if self.meta(h)["version"] is not None:
             return self.read(h, op, **args)
-        return dict(deployed=False)
+        raise Unreachable(h + ": node package is not installed")
 
     def event_pages(self, h, cursor, **filters):
         result = []
@@ -511,28 +511,10 @@ class Client:
             cache = local.cache()
             if time.time() - cache["ts"] < 20:
                 return
-            entries = sorted(self.pending(), key=lambda entry: "pending_job" not in entry[1]["request"]["args"])
+            # Refresh observations only. Neither forgotten requests nor work on other
+            # projects may be advanced by a query, a waiter or a legacy timer.
             requested_at = time.time()
             snaps = parallel(self.hosts, self.status)
-            model = {h: dict(s, jobs=list(s.get("jobs", []))) for h, s in snaps.items()}
-            parents = {}
-            if any(r.get("state") == "held" for _, r in entries):
-                pages = parallel([h for h, s in snaps.items() if s.get("deployed")],
-                                 lambda h: self.read(h, "list", all=True))
-                parents = self.local_jobs()
-                parents.update((j["id"], j) for page in pages.values() for j in page.get("jobs", []))
-            for entry in entries:
-                if entry[1]["host"] is not None and entry[1]["host"] not in self.hosts:
-                    continue
-                try:
-                    response = self.deliver(entry, model, parents)
-                except Failure as exc:
-                    print(str(exc), file=sys.stderr)
-                else:
-                    for j in (response or {}).get("jobs", []):
-                        if j["status"] == "rejected":
-                            print(j["id"] + ": " + j["reason"], file=sys.stderr)
-            migration.migrate(self, model)
             deployed = [h for h, s in snaps.items() if s.get("deployed")]
             pages = parallel(deployed, lambda h: self.event_pages(h, cache["event_heads"].get(h, 0)))
             heads, routes, moves = {}, [], []
@@ -562,7 +544,7 @@ class Client:
     def info(self, jid, preferred=None, dependency=False):
         local_job = self.local_jobs().get(jid)
         if local_job:
-            check_host = local_job["state"] == "rejected" or local_job.get("prev")
+            check_host = local_job["state"] in ("rejected", "undelivered") or local_job.get("prev")
             if not check_host or local_job["host"] not in self.hosts:
                 return None, dict(job=local_job, runs=[], leases=[])
             preferred = preferred or local_job["host"]
@@ -585,7 +567,7 @@ class Client:
             elif len(self.hosts) == 1:
                 h, = self.hosts
         if not h:
-            raise Failure("unknown job " + jid + " in local cache; refresh with gtb pump or gtb ps --all --history")
+            raise Failure("unknown job " + jid + " in local cache; refresh with gtb ps --all --history")
         if h not in self.hosts:
             raise Failure("host %s for %s is no longer in fleet.json" % (h, jid))
         try:
@@ -594,8 +576,8 @@ class Client:
             if local_job and exc.kind == "invalid_request" and str(exc) == "unknown job " + jid:
                 return None, dict(job=local_job, runs=[], leases=[])
             raise
-        if local_job and local_job["state"] == "rejected":
-            local.clear_rejections([jid])
+        if local_job and local_job.get("request_id"):
+            item["pending_request"] = local_job["request_id"]
         while item["job"]["state"] in ("migrating", "moved"):
             j = item["job"]
             if j["to"] not in self.hosts:
@@ -626,29 +608,3 @@ class Client:
             local.replace_jobs(item["job"]["session"], set(chain), item["job"]["id"], h)
             item["chain"] = chain + [item["job"]["id"]]
         return h, item
-
-
-def pump_agent(on):
-    path = Path.home() / "Library/LaunchAgents/org.gpu-turbo.pump.plist"
-    domain = "gui/%d" % os.getuid()
-    label = domain + "/" + path.stem
-    loaded = subprocess.run(["launchctl", "print", label], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL).returncode == 0
-    if on:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        args = [str(Path(__file__).resolve().parents[3] / "bin/gtb"), "pump"]
-        spec = dict(Label=path.stem, ProgramArguments=args, StartInterval=60)
-        if "GPU_TURBO_CTL_HOME" in os.environ:
-            spec["EnvironmentVariables"] = {"GPU_TURBO_CTL_HOME": str(paths()[1])}
-        if not path.exists() or plistlib.loads(path.read_bytes()) != spec:
-            if loaded:
-                subprocess.run(["launchctl", "bootout", label], check=True)
-                loaded = False
-            path.write_bytes(plistlib.dumps(spec))
-        if not loaded:
-            subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
-    else:
-        if loaded:
-            subprocess.run(["launchctl", "bootout", label], check=True)
-        path.unlink(missing_ok=True)
-    return dict(enabled=on)

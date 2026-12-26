@@ -16,14 +16,14 @@ def main():
     parser = argparse.ArgumentParser(prog="gpu-turbo")
     node = parser.add_subparsers(dest="entry", required=True).add_parser("node")
     verbs = node.add_subparsers(dest="verb", required=True)
-    for verb in ("rpc", "ensure"):
+    for verb in ("rpc", "admin", "ensure"):
         verbs.add_parser(verb)
     verbs.add_parser("daemon").add_argument("--detach", action="store_true")
     verbs.add_parser("supervise").add_argument("run_id", type=identifier)
     args = parser.parse_args()
-    if args.verb == "rpc":
+    if args.verb in ("rpc", "admin"):
         try:
-            response = rpc.handle(home_dir(), json.load(sys.stdin))
+            response = rpc.handle(home_dir(), json.load(sys.stdin), admin=args.verb == "admin")
         except (ValueError, TypeError, KeyError) as exc:
             response = rpc.error("invalid_request", str(exc))
         except sqlite3.OperationalError as exc:

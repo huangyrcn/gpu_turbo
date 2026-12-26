@@ -7,9 +7,11 @@ import subprocess
 import time
 from unittest.mock import patch
 
-from gpu_turbo.controller import local
+from gpu_turbo.controller import local, migration
+from gpu_turbo.controller.admin import AdminClient
 from gpu_turbo.controller.client import Client
 from gpu_turbo.node import rpc
+from gpu_turbo.node.common import atomic
 from tests.controller.test_migration import Nodes
 from gpu_turbo.controller.transport import RPCError, Transport, Unreachable
 from tests.controller.test_controller import ControllerFixture
@@ -30,6 +32,8 @@ class FinalReview(ControllerFixture):
 
         with patch.object(self.client, "status", side_effect=outage):
             self.pump()
+            self.assertNotIn(child["id"], self.t.sims["b"].jobs)
+            self.client.retry(child["request_id"])
             self.assertNotIn(child["id"], local.outcomes())
             new, = self.call("submit", "-H", "b", "--", "true")["jobs"]
         self.pump()
@@ -45,18 +49,28 @@ class FinalReview(ControllerFixture):
                 sent.append(req["args"]["policy"]["gpus_allowed"])
             return rpc(h, req)
 
-        with patch.object(self.t, "rpc", side_effect=Unreachable("ssh failed")):
+        admin = AdminClient(self.client.config, self.t)
+        self.assertFalse(hasattr(self.client, "push_policy"))
+        with patch.object(self.t, "admin", side_effect=Unreachable("ssh failed")):
             with self.assertRaises(Unreachable):
-                self.client.push_policy("a")
+                admin.push_policy("a")
         self.assertFalse(self.client.pending())
         # An earlier release may already have left an obsolete policy on disk.
-        self.client.enqueue("a", "set_policy", policy=self.client.policy("a"))
+        req = dict(v=1, req_id="old-policy", op="set_policy", args=dict(policy=self.client.policy("a")))
+        path = self.client.outbox / "old-policy.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(dict(host="a", request=req)))
+        before = path.read_bytes()
         self.client.config["hosts"]["a"]["gpus_allowed"] = [0]
-        with patch.object(self.t, "rpc", side_effect=record), patch.object(self.client, "POLICY_RETRY_S", ()):
+        with patch.object(self.t, "rpc", side_effect=record), patch.object(self.t, "admin") as manage:
             self.pump()
-        # A follower discards obsolete policies and never pushes a replacement.
+            entry, = self.client.pending_summary()
+            self.assertFalse(entry["replayable"])
+            with self.assertRaisesRegex(local.Failure, "management request"):
+                self.client.retry(req["req_id"])
+            manage.assert_not_called()
         self.assertEqual(sent, [])
-        self.assertFalse(self.client.pending())
+        self.assertEqual(path.read_bytes(), before)
 
     def test_denied_exec_removed_before_replay(self):
         jid = self.call("reserve", "-H", "a")["jobs"][0]["id"]
@@ -76,11 +90,16 @@ class FinalReview(ControllerFixture):
         self.client.metadata.clear()
         with patch("gpu_turbo.controller.client.content_hash", side_effect=lambda: self.build):
             for self.build in ("cache", "checkout") * 3:
-                self.assertIn("fleet deploy a", self.client.status("a")["warning"])
+                warning = self.client.status("a")["warning"]
+                self.assertIn("管理员", warning)
+                self.assertNotIn("fleet deploy", warning)
             self.assertNotIn(("a", "upload"), self.t.calls)
             self.assertNotIn(("a", "shutdown"), self.t.calls)
-            self.assertTrue(self.client.deploy("a", False)["uploaded"])
-            self.assertNotIn("warning", self.client.status("a"))
+        self.assertFalse(hasattr(self.client, "deploy"))
+        admin = AdminClient(self.client.config, self.t)
+        self.assertTrue(admin.deploy("a", False)["uploaded"])
+        self.client.metadata.clear()
+        self.assertNotIn("warning", self.client.status("a"))
 
     def test_launcher_ignores_project_modules(self):
         gtb = Path(__file__).resolve().parents[2] / "plugins/gpu-turbo/bin/gtb"
@@ -114,11 +133,10 @@ class FinalReview(ControllerFixture):
         self.assertGreaterEqual(times[1] - times[0], 0.99)
 
     def test_submit_returns_while_pump_locked(self):
-        with local.lock(local.paths()[1] / "pump.lock"), patch("gpu_turbo.controller.api.subprocess.Popen") as launch:
+        with local.lock(local.paths()[1] / "pump.lock"), patch("subprocess.Popen") as launch:
             local.save_cache(dict(local.cache(), ts=time.time() - 21))
             self.assertIn("id", self.call("submit", "--", "true")["jobs"][0])
-            launch.assert_called_once()
-            self.assertTrue(launch.call_args[1]["start_new_session"])
+            launch.assert_not_called()
 
 
 class DatabaseReview(ControllerFixture):
@@ -141,15 +159,26 @@ class DatabaseReview(ControllerFixture):
                             "--", "child", code=125)
         child = out["undelivered"][0]["id"]
         self.t.now += 61
-        self.client.write(source, "migrate_out", id=submitted["id"], successor="next", to=dest)
+        moved = self.client.write(source, "migrate_out", id=submitted["id"], successor="next", to=dest)["job"]
         self.pump()
+        self.assertEqual(self.client.local_jobs()[child]["state"], "undelivered")
+        rid = out["undelivered"][0]["request_id"]
+        with self.assertRaisesRegex(local.Failure, "migration in progress"):
+            self.client.retry(rid)
+        self.assertEqual(self.client.local_jobs()[child]["request_id"], rid)
+        migration.finish(self.client, source, moved)
+        reply = self.call("retry", rid, code=125)
+        self.assertEqual(reply["state"], "held")
         job = self.client.local_jobs()[child]
+        self.assertEqual(reply["result"]["jobs"][0]["request_id"], job["request_id"])
         self.assertEqual((job["state"], job["after"]), ("held", ["next", other["id"]]))
         local.job_index([dict(id="next", host=dest)])
         for h, jid in [(source, other["id"]), (dest, "next")]:
             with closing(self.t.db(h)) as db:
                 db.execute("UPDATE jobs SET state='succeeded' WHERE id=?", (jid,))
         self.pump()
+        self.assertEqual(self.client.local_jobs()[child]["state"], "held")
+        self.client.retry(job["request_id"])
         self.assertEqual(self.client.info(child)[1]["job"]["state"], "queued")
 
     def test_withdraw_pending_batch_member_and_held(self):
@@ -166,9 +195,16 @@ class DatabaseReview(ControllerFixture):
         held = self.call("submit", "-H", "b", "--after", sibling, "--", "child")["jobs"][0]["id"]
         self.client.metadata.clear()
         self.t.offline.add(host)
-        self.assertEqual(self.call("cancel", cancelled, held)["ids"], [cancelled, held])
+        reply = self.call("cancel", cancelled, held, code=125)
+        self.assertEqual(reply["ids"], [held])
+        self.assertIn("outbox", reply["errors"][cancelled])
         self.t.offline.clear()
         self.pump()
+        pending = {r["op"]: r["request"] for r in self.client.pending_summary()}
+        self.assertEqual(set(pending), {"cancel", "submit"})
+        self.client.retry(pending["cancel"])
+        self.assertEqual([r["request"] for r in self.client.pending_summary()], [pending["submit"]])
+        self.client.retry(pending["submit"])
         self.client.invoke(host, original)
         self.pump()
         for jid in (cancelled, held):
@@ -196,6 +232,8 @@ class DatabaseReview(ControllerFixture):
         self.t.now += 61
         self.t.start_on.add("b")
         self.pump()
+        self.assertEqual(self.client.info("cpu-default")[0], "a")
+        migration.migrate(self.client, local.cache()["hosts"])
         job = self.client.info("cpu-default")[1]["job"]
         self.assertEqual((job["host"], job["res"]["cpus"], job["granted_cpus"]), ("b", None, 3))
         with closing(self.t.db("b")) as db:
@@ -207,6 +245,7 @@ class PumpCost(ControllerFixture):
     def test_hundred_jobs_five_hosts(self):
         hosts = list("abcde")
         cfg = dict(self.client.config, hosts={h: dict(ssh=[h]) for h in hosts})
+        atomic(local.paths()[0], cfg)  # The local cache filters out unconfigured hosts.
         nodes = Nodes(cfg)
         client = Client(cfg, nodes)
         owner = dict(session="s", controller=socket.gethostname())
@@ -218,7 +257,11 @@ class PumpCost(ControllerFixture):
         nodes.now += 61
         local.save_cache(dict(local.cache(), ts=0))
         client.pump()
-        counts = Counter(op for _, op in nodes.calls if op != "meta")
+        self.assertFalse(any(op in rpc.WRITES for _, op in nodes.calls))
+        migration.migrate(client, local.cache()["hosts"])
+        handshakes = Counter(h for h, op in nodes.calls if op == "hello")
+        self.assertTrue(all(n <= 1 for n in handshakes.values()), handshakes)
+        counts = Counter(op for _, op in nodes.calls if op not in ("meta", "hello"))
         with closing(nodes.db("a")) as db:
             moved, = db.execute("SELECT count(*) FROM jobs WHERE state='moved'").fetchone()
         self.assertEqual(moved, 5)

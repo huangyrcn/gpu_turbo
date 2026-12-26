@@ -1,8 +1,6 @@
 import os
-from pathlib import Path
 import queue
 import threading
-import subprocess
 import time
 
 from gpu_turbo.kernel.lifecycle import claim_deadline
@@ -27,21 +25,7 @@ def session_state(session):
         return s
 
 def cached():
-    data = local.cache()
-    background_pump(data, 60)
-    return data
-
-
-def background_pump(data, max_age):
-    cfg, root = local.paths()
-    if time.time() - data["ts"] > max_age and cfg.exists():
-        stamp = root / "cache/pump-request"
-        with local.lock(stamp.with_suffix(".lock")):
-            if not stamp.exists() or time.time() - stamp.stat().st_mtime > 20:
-                stamp.touch()
-                gtb = Path(__file__).resolve().parents[3] / "bin/gtb"
-                subprocess.Popen([str(gtb), "pump"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+    return local.cache()
 
 
 def jobs(data):
@@ -362,7 +346,7 @@ def idle_line(idle):
     cards = " · ".join("%s GPU%s %.1fG%s" % (h, ",".join(indices), free / 1024, " shared" if kind != "clean" else "")
                        for (h, free, kind), indices in groups.items())
     blocked = " · ".join("%s %s" % (j["id"], j["blocked_reason"] or "queued") for j in idle["queued"])
-    return "IDLE for project %s: %s%s — gtb submit / gtb idle --ack" % (
+    return "IDLE for project %s: %s%s" % (
         idle["project"], cards, (" · " + blocked) if blocked else "")
 
 

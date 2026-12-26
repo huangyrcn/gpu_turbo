@@ -8,7 +8,7 @@
     {
       "name": "gpu-turbo",
       "source": "./plugins/gpu-turbo",
-      "description": "GPU/CPU fleet scheduler for coding agents: submit jobs with gtb, it picks hosts and GPUs, shares cards, queues, wakes the agent, and pushes idle capacity."
+      "description": "GPU and CPU job scheduling over SSH. Explicit commands and read-only monitoring."
     }
   ]
 }

@@ -11,7 +11,9 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.25"
+from .query import locked
+
+VERSION = "0.3.0"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -236,14 +238,6 @@ def acquire(path, shared=False, wait=0):
                 f.close()
                 return None
             time.sleep(min(0.02, remaining))
-
-
-def locked(path):
-    f = acquire(path, shared=True)
-    if f is None:
-        return True
-    f.close()
-    return False
 
 
 def node_command(*args):

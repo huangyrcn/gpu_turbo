@@ -101,11 +101,21 @@ class RuntimeTests(unittest.TestCase):
         self.call("shutdown")
         self.until(lambda: not locked(self.home / "daemon.lock"))
 
+    def ensure_online(self):
+        subprocess.run(NODE + ["ensure"], check=True)
+        path = self.home / "daemon.lock"
+        self.until(lambda: locked(path) and path.read_text())
+
     def message(self, op, req_id=None, **args):
         return dict(v=1, op=op, args=args, req_id=req_id or uuid.uuid4().hex)
 
     def send(self, req):
-        run = subprocess.run(NODE + ["rpc"], input=json.dumps(req), stdout=subprocess.PIPE, text=True,
+        # The controller never starts a daemon implicitly. Test fixtures that
+        # need an online writer start the service explicitly before the RPC.
+        if req["op"] in rpc.WRITES and not locked(self.home / "daemon.lock"):
+            self.ensure_online()
+        verb = "admin" if req["op"] in rpc.ADMIN else "rpc"
+        run = subprocess.run(NODE + [verb], input=json.dumps(req), stdout=subprocess.PIPE, text=True,
                              check=True, timeout=20)
         return json.loads(run.stdout)
 
@@ -435,7 +445,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(locked(self.home / "daemon.lock"))
         subprocess.run(NODE + ["ensure"], check=True)
         path = self.home / "daemon.lock"
-        self.until(lambda: path.read_text() and locked(path))
+        self.until(lambda: locked(path) and path.read_text())
         pid = int(path.read_text())
         subprocess.run(NODE + ["ensure"], check=True)
         self.assertEqual(int(path.read_text()), pid)
@@ -756,7 +766,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual({v.split(b"=")[0] for v in env if v.startswith(b"GPU_TURBO_")},
                          {b"GPU_TURBO_HOME", b"GPU_TURBO_NVIDIA_SMI"})
         with patch.dict(os.environ, GPU_TURBO_SESSION="outer"):
-            self.call("hello")
+            self.assertEqual(self.send(self.message("hello"))["error"]["code"], "daemon_not_running")
+            self.ensure_online()
         self.until(lambda: lock.read_text())
         pid = int(lock.read_text())
         self.assertIn(b"node\0daemon\0", Path("/proc/%d/cmdline" % pid).read_bytes())
@@ -1140,7 +1151,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.mps_calls("start")), 1)  # the new daemon reused the running one
         self.stop()
         self.configure(mps_idle_stop_s=0.3)
-        self.call("status")  # any request starts the daemon
+        self.ensure_online()
         self.until(lambda: self.mps_calls("quit"))
         self.submit(self.spec("c", ":"))
         self.reaches("c", "succeeded")
@@ -1249,6 +1260,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_local_card_cap_stays_out_of_policy(self):
         self.gpus([0, 0, 0])
+        self.ensure_online()
         before = self.call("hello")["policy_hash"]
         atomic(self.home / "local.json", dict(gpu_cap=0, gpu_cap_prefer=[]))
         self.assertEqual(self.call("hello")["policy_hash"], before)
@@ -1269,6 +1281,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_local_extra_cards_state_and_validation(self):
         self.gpus([0, 0, 0, 0])
+        self.ensure_online()
         before = self.call("hello")["policy_hash"]
         extra = dict(keep_empty=[1, 2], empty_s=1)
         atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_extra=extra))
@@ -1306,6 +1319,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_local_share_settings_and_state(self):
         self.gpus([4096, 4096])
+        self.ensure_online()
         before = self.call("hello")["policy_hash"]
         local = dict(gpu_cap=1, gpu_cap_share=dict(steady_s=1), gpu_cap_extra=dict(keep_empty=[0], empty_s=1))
         atomic(self.home / "local.json", local)
