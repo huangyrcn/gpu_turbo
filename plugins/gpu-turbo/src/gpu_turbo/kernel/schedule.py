@@ -1,4 +1,4 @@
-from .accounting import ACTIVE, card_cap, classify, share_room, with_others
+from .accounting import ACTIVE, card_cap, classify, share_room, unattributed, with_others
 from .capacity import MemoryBudget, drained_mib, retry_ceiling
 from .lifecycle import elastic_vram, profile_key, request_mib
 
@@ -24,17 +24,14 @@ def _within_cap(cards, limits):
 
 
 def _share_block(job, need, card, limits, policy):
-    """Why the node-local cap keeps this job off a card that others use too (None: it may go there)."""
-    if limits.room is None:
-        return None
-    if not policy.get("gpu_cap_share"):
-        return None if card["leases"] else "external use %d MiB; under the card cap only clean cards open" % (
-            card["external_mib"])
-    if not card["leases"] and not limits.squeeze:
-        return "external use %d MiB; only clean cards open now" % card["external_mib"]
+    """Test every external grant, even on nodes without a card-count limit."""
+    room, reason = share_room(card, policy, limits)
+    if room == 0:
+        return reason
     if need is None or job["res"]["exclusive"] or job["res"]["gpus"][0] > 1:
         return "only one-card jobs with a known size run beside others"
-    room, reason = share_room(card, policy)
+    if job["retry_gpu_uuid"] is not None:
+        return "previous OOM, waiting for clean card"
     return reason if need > room else None
 
 
@@ -76,8 +73,6 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
         return card["util"], card["sched_free_mib"], card["index"]
 
     shared = sorted(own, key=fit_order) + sorted(ext, key=fit_order)
-    if limits.squeeze and not (pack or res["light"]):  # below the base cap: take one more card first
-        shared.sort(key=lambda card: bool(card["leases"]))
     if need is not None and retry is None and (pack or res["light"]):
         return _within_cap(shared + normal + reserved, limits)
     return _within_cap(normal + shared + reserved, limits)
@@ -93,8 +88,9 @@ def _drain_cards(job, cards, profiles, policy, previous):
         if not card["allowed"] or not card["healthy"] or card["index"] in limits.blocked:
             continue
         foreign = card["external_mib"] > policy["clean_threshold_mib"]
-        if foreign and (whole or job["retry_gpu_uuid"] or not policy["squeeze_foreign"]
-                        or policy.get("gpu_cap_share") or limits.room is not None and not card["leases"]):
+        if foreign and (whole or job["res"]["gpus"][0] > 1 or job["retry_gpu_uuid"]
+                        or unattributed(card, policy) or not policy["squeeze_foreign"] or policy.get("gpu_cap_share")
+                        or limits.room is not None and not card["leases"]):
             continue
         usable = drained_mib(card, policy)
         if _fits(job, need, usable, card["total_mib"]):
@@ -160,8 +156,8 @@ def _gpu_reason(job, need, cards, available, policy, now):
             cause = "disabled by policy"
         elif not g["healthy"]:
             cause = "probe failed"
-        elif with_others(g, policy) and not exclusive and _share_block(job, need, g, limits, policy):
-            cause = _share_block(job, need, g, limits, policy)
+        elif with_others(g, policy) and not exclusive and (reason := _share_block(job, need, g, limits, policy)):
+            cause = reason
         elif exclusive:
             cause = "exclusive job " + exclusive
         elif g["drain_job"] and g["drain_job"] != job["id"]:
@@ -329,7 +325,8 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
         job = waiting[jid]
         maximum = job["res"]["gpus"][1]
         extra = maximum - len(grant["leases"])
-        if extra:
+        if extra and not any(with_others(cards[l["gpu_index"], l["gpu_uuid"]], policy)
+                             for l in grant["leases"]):
             picks = candidates(job, cards.values(), profiles, policy, now, extra=True)
             reserve(job, picks[:extra], request_mib(job, profiles))
 

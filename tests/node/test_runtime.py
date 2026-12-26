@@ -403,7 +403,11 @@ class RuntimeTests(unittest.TestCase):
         self.reaches("cpu", "succeeded")
         self.reaches("gpu", "succeeded")
         env = dict(line.split("=", 1) for line in (self.home / "gpu.env").read_text().splitlines() if "=" in line)
-        self.assertEqual(env["GPU_TURBO_CPUS"], str(min(8, os.cpu_count())))
+        # The host probe measures real load. A default CPU request can receive fewer than eight.
+        granted = self.call("info", id="gpu")["job"]["granted_cpus"]
+        self.assertTrue(1 <= granted <= min(8, os.cpu_count()))
+        self.assertEqual(env["GPU_TURBO_CPUS"], str(granted))
+        self.assertEqual(env["OMP_NUM_THREADS"], str(granted))
         self.assertIn("GPU_TURBO_CPUS=1", (self.home / "cpu.env").read_text().splitlines())
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0")
         self.assertEqual(env["GPU_TURBO_VRAM_MIB"], "20480")
@@ -414,7 +418,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("CUDA_VISIBLE_DEVICES=", (self.home / "cpu.env").read_text().splitlines())
 
     def test_b12_oom_retry_and_final(self):
-        self.gpus([1400])
+        self.gpus([1400], apps="GPU-0, 9999999, 1400")
         j = self.spec("oom", "echo 'CUDA out of memory'; exit 5", retries_oom=2, run_ids=["r1", "r2", "r3"])
         self.submit(j)
         self.until(lambda: store.jobs(self.db)[0].get("retry_gpu_uuid"))
@@ -428,7 +432,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("out of memory", self.call("logs", run_id="r2")["text"])
 
     def test_b12_oom_after_policy_closes_gpu(self):
-        self.gpus([1400])
+        self.gpus([1400], apps="GPU-0, 9999999, 1400")
         cmd = "while [ ! -f finish ]; do sleep .05; done; echo CUDA_ERROR_OUT_OF_MEMORY; exit 1"
         self.submit(self.spec("a", cmd, retries_oom=1, run_ids=["a1", "a2"]))
         self.reaches("a", "running")
@@ -1317,8 +1321,23 @@ class RuntimeTests(unittest.TestCase):
             store.jobs(self.db, "WHERE id=?", (waiting,))[0]["blocked_reason"] or ""))
         self.until(lambda: list(store.meta(self.db, "gpu_cap_days").values())[0]["opened"] == 1)
 
+    def test_shadow_keeps_waiting_requests_before_grant_and_publishes_only_summary(self):
+        self.gpus([4096], apps="GPU-0, 9999999, 4096")
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_share=dict(ours=1, steady_s=1, shadow=True)))
+        self.ensure_online()
+        self.submit(self.spec("single", "sleep 30", res=dict(gpus=[1, 1], vram_mib=1024, cpus=1)))
+        self.reaches("single", "running")
+        self.until(lambda: self.call("status").get("share_shadow", {}).get("ts"))
+        self.assertNotIn("shadow", (self.home / "policy.json").read_text())
+        snap = self.call("status")
+        self.assertTrue(snap["policy"]["gpu_cap_share"]["shadow"])
+        self.assertEqual(snap["gpus"][0]["sched_free_mib"], 0)
+        self.assertNotIn("windows", snap["share_shadow"])
+        self.assertNotIn("history", snap["share_shadow"])
+        self.assertNotIn("single", json.dumps(snap["share_shadow"]))
+
     def test_local_share_settings_and_state(self):
-        self.gpus([4096, 4096])
+        self.gpus([4096, 4096], apps="GPU-0, 9999999, 4096\nGPU-1, 9999998, 4096")
         self.ensure_online()
         before = self.call("hello")["policy_hash"]
         local = dict(gpu_cap=1, gpu_cap_share=dict(steady_s=1), gpu_cap_extra=dict(keep_empty=[0], empty_s=1))
@@ -1332,14 +1351,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.call("hello")["policy_hash"], before)
         self.assertFalse({"gpu_cap_share", "gpu_share_state"} & set(read_json(self.home / "policy.json")))
         self.assertEqual(self.state("large"), "queued")
-        self.until(lambda: "beside others gtb holds up to" in (
+        self.until(lambda: "waiting for GPU memory sample" in (
             store.jobs(self.db, "WHERE id=?", ("large",))[0]["blocked_reason"] or ""))
         total = self.call("status")["gpus"][0]["total_mib"]
         self.assertLessEqual(max(c["sched_free_mib"] for c in self.call("status")["gpus"] if c["class"] == "ext"),
                              0.2 * total - 1024)
         for bad in (dict(gpu_cap_share={}), dict(gpu_cap=1, gpu_cap_share=[1]),
                     dict(gpu_cap=1, gpu_cap_share=dict(ours=20)), dict(gpu_cap=1, gpu_cap_share=dict(others=0)),
-                    dict(gpu_cap=1, gpu_cap_share=dict(steady_s="1")), dict(gpu_cap=1, gpu_cap_share=dict(more=1))):
+                    dict(gpu_cap=1, gpu_cap_share=dict(steady_s="1")), dict(gpu_cap=1, gpu_cap_share=dict(more=1)),
+                    dict(gpu_cap=1, gpu_cap_share=dict(shadow=1))):
             atomic(self.home / "local.json", bad)
             p = store.effective(self.db, self.home)
             self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_share"))

@@ -80,7 +80,7 @@ class ScenarioTests(unittest.TestCase):
             history = sim.profiles.get(spec["profile"], {}).get("peaks")
             if need is None and history and not res["exclusive"]:
                 need = (max(history) * 115 + 99) // 100 + 512
-            may_share_ext = (need is not None and not res["exclusive"] and not spec["retry_gpu_uuid"]
+            may_share_ext = (res["gpus"][0] == 1 and need is not None and not res["exclusive"] and not spec["retry_gpu_uuid"]
                              and policy["squeeze_foreign"])
             choices = []
             for group in combinations(policy["gpus_allowed"], res["gpus"][0]):
@@ -96,6 +96,7 @@ class ScenarioTests(unittest.TestCase):
                 drains = dict.fromkeys(min(choices)[2], owner)
         if drains:
             seen.add("drain")
+        added_to_external = set()
         for extra in [False, True]:
             for grant in decisions["grants"]:
                 jid = grant["job"]
@@ -113,6 +114,12 @@ class ScenarioTests(unittest.TestCase):
                     self.assertIn(i, policy["gpus_allowed"])
                     self.assertEqual(drains.get(i, jid), jid)
                     self.assertNotIn(i, exclusive)
+                    if external[i] > policy["clean_threshold_mib"]:
+                        self.assertNotIn(i, added_to_external)
+                        added_to_external.add(i)
+                        self.assertEqual(len(leases), 1)
+                        self.assertIsNotNone(request_mib(spec, sim.profiles))
+                        self.assertTrue(all(sim.usage(l["job"]) > 0 for l in sim.leases if l["gpu_index"] == i))
                     if lease["exclusive"]:
                         self.assertIn(i, clean)
                         exclusive.add(i)

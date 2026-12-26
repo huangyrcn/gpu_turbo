@@ -7,7 +7,7 @@ import time
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import profile_key
-from . import daemon, probe, query, store
+from . import daemon, probe, query, share_shadow, store
 from .common import (LOG_CHUNK, VERSION, WATCH_BATCH, WATCH_SECONDS, atomic, check, identifier, locked,
                      number, policy, policy_hash, strings)
 
@@ -399,6 +399,8 @@ def read_op(db, home, op, a, p):
             raw, _, _ = probe.sample(db, home, p, raw)
         with store.transaction(db):
             status = probe.snapshot(db, home, store.effective(db, home), raw)
+            if (status["policy"].get("gpu_cap_share") or {}).get("shadow"):
+                status["share_shadow"] = share_shadow.summary(db)
             if fresh_probe:
                 starts = dict(db.execute("SELECT job_id,started_at FROM runs WHERE ended_at IS NULL"))
                 status["gpus"] = [kernel.reconcile_card(c, starts, status["profiles"], status["policy"],

@@ -1,4 +1,4 @@
-# GPU Turbo 0.3.0 设计
+# GPU Turbo 0.3.1 设计
 
 > 本文说明此版本的行为。实际部署版本、权限和可用资源以目标节点为准。安装客户端不会升级节点。操作入口见 [README](../README.md)，各平台接入见 [PLATFORMS](PLATFORMS.md)。
 
@@ -265,7 +265,7 @@ pass(now):
 | 普通（计算型） | clean（保留名额之外）→ own（利用率低者先，其次 best-fit）→ ext（同前；需 `squeeze_foreign`）→ 保留的 clean（需等待 >= `reserve_patience_s`） |
 | `light`，或队列里有被阻塞的整卡任务时 | own → ext → clean → 保留的 clean |
 | `exclusive` | clean → 保留的 clean |
-| 未声明显存且无画像 | clean → `free >= 0.5 × total` 的 own / ext 卡 → 保留的 clean |
+| 未声明显存且无画像 | clean → `free >= 0.5 × total` 的 own 卡 → 保留的 clean |
 | OOM 重试 | 同普通，但跳过 ext |
 
 保留量和加卡规则以 §9.1 为准。没有动态加卡策略时，取卡后剩余干净卡数达到 `reserve_empty` 才算未动用保留卡。等待时间从任务到达本机算起。配置了 `gpu_cap_share` 时还要满足外部占用稳定、显存预算和任务类型限制。
@@ -431,13 +431,21 @@ gtb 默认让多个任务共卡，但不同进程在同一张卡上是分时运�
 - 配了 `gpu_cap_extra` 的主机不再看策略里的 `reserve_empty`，给别人留几张空卡只由 `keep_empty` 决定。`keep_empty` 可以是 0，即不留空卡。
 - 字段非法时同样按 `gpu_cap: 0` 加 `local_error` 处理。0.2.23 及更早的节点不认识 `gpu_cap_extra`，会按字段非法停止开新卡，所以回滚前先把 `local.json` 改回不含它的写法。
 
-0.2.25 起可用 `gpu_cap_share` 允许与外部进程共卡，例如 `{"gpu_cap": 3, "gpu_cap_share": {"ours": 0.2, "others": 0.6, "steady_s": 600}}`，三个字段都可省略，默认值即此例。两个比例都按整卡显存算，不同容量的卡用同一套设定。没有配置它时，有卡数上限的主机仍只开干净卡。
+配置了 `gpu_cap` 的节点可用 `gpu_cap_share` 允许外部共卡，例如 `{"gpu_cap": 3, "gpu_cap_share": {"ours": 0.2, "others": 0.6, "steady_s": 600}}`。三个字段都可省略，默认值即此例。比例以整卡容量计算。无 `gpu_cap_share` 时，有卡数上限的节点只开干净卡。
 
-- **只在不足 `gpu_cap` 张、又没有干净卡时挤**：外部占用不超过 `others`，并且连续 `steady_s` 变化不超过整卡的 5%，才可开这张卡，先选利用率最低的。到了 `gpu_cap` 张，再开的只能是干净卡。`steady_s` 从外部占用首次超过 `clean_threshold_mib` 算起，用外部进程的显存之和判断，不受本机任务启动时的短暂误差影响。设这一条是因为外部程序刚启动时占用常会猛涨（3090 实测：占用不到 4 GiB 的卡，30 分钟内有 22% 又涨了 8 GiB 以上）。
-- **与别人同卡时，gtb 合计不超过 `ours`**：按该卡各租约 `max(预留, 实测)` 之和加新任务的需求计算，不分谁先来。超出时只是不再加任务，不终止已有任务。
-- 独占、多卡以及显存需求未知的任务不与外部进程共卡；也不为饥饿任务排空有外部进程的卡。
-- `status` 里有外部进程的卡，`sched_free_mib` 已按上述规则收窄，不能再加任务时为 0。排队原因有 `memory of others changed within 10 min`、`others hold 70% of the card, over 60%`、`beside others gtb holds up to 4915 MiB, 915 left`、`only one-card jobs with a known size run beside others` 和 `external use N MiB; only clean cards open now`。
-- 各卡的稳定起点记在策略的 `gpu_share_state`。两次轮询相隔超过 `steady_s` 的一半（至少 2 分钟）就重新计时；主机很忙时一轮可能要几分钟，间隔较短且占用没变仍算稳定。`gpu_cap_state.shared` 是当前与别人共用的卡数，`gpu_cap_days` 的 `shared` 按天累计共用的卡秒数。字段非法时停止开新卡。0.2.24 及更早的节点不认识 `gpu_cap_share`，回滚前先从 `local.json` 去掉它。
+- **首次进入**。只有 GTB 持卡数不足 `gpu_cap` 且无干净卡时才可新开有外部进程的卡。超过基础卡数后仅用干净卡扩容。
+- **每次追加**。包括外部进程后来加入的卡。配置了 `gpu_cap_share` 时，外部占用不得超过 `others`，外部进程用量相对起点的偏差须连续 `steady_s` 不超过整卡的 5%。GTB 的合计用量按各作业 `max(预留, 实测)` 之和加新申请计算，上限为 `ours`。比例设为 1 时只受实际余量等条件约束。
+- **所有节点**。只有显存需求已知、非独占的单卡任务可与外部进程共卡。可伸缩任务若选中外部卡，本轮不再扩为多卡。每张外部卡每轮至多新增一项，所有在卡任务测到正显存后才可继续追加。外部未归因用量超过 `clean_threshold_mib` 时暂停追加并重算稳定期。这样做也可能延迟存在启动测量误差的卡。GTB 自有卡继续允许同轮并行启动。外部显存增长不会终止在跑任务。
+- **观察间断**。稳定起点在 `gpu_share_state`，采样故障、时钟倒退或间隔超过 `max(120 秒, steady_s/2)` 时重算。主机的分配、排队原因和 `status` 共用显存检查，无法追加的外部卡在可排量中不计可用显存。可在 `why` 查看等待显存采样、外部用量尚不稳定、外部比例超限等原因。
+- **余量**。外部共卡总余量为 `vram_margin_mib + foreign_headroom_mib`，每卡扣一次。节点不会为此改写提交的显存数值。示例中将 `others` 和 `ours` 都设为 1，并在主机策略设置 `vram_margin_mib=512`、`foreign_headroom_mib=4608`，即可使用总留 5 GiB 的方式。
+
+#### 可选的后台比较
+
+仅在 0.3.1 及以上节点的 `local.json` 中给 `gpu_cap_share` 增加 `"shadow": true`。升级先节点后客户端，回退前先删除该键。旧节点遇到未知字段会暂停开新卡。开启后按正常调度结果派发，观测器单独比较候选余量，不修改作业、资源或策略。关闭时不采集，重启后重新积累窗口。
+
+`status --json` 中主机的 `share_shadow` 约每分钟刷新。每张卡取不重叠的 30 分钟窗口，剔除有 GTB 作业、无法归因、丢卡或采样间隔超过 90 秒的窗口。在同主机最近 200 个完整样本中按起始占用取距离最近的三分之一，至少 20 个。预测余量为这些窗口的峰值第 90 百分位减当前占用，向上取整至 512 MiB，最低 5 GiB。样本不足时 `margin_mib` 的相应值为空。
+
+`legacy` 对比 60% 加总留 2.5 GiB，`fixed5` 使用总留 5 GiB。`paired5` 和 `dynamic` 仅在有预测时做同批比较。每轮按首次进入的外部卡和当时等待的申报量统计 `checks` 及其中能放下的 `fits`。同一排队任务可以被重复计数。完整窗口只按开窗时的组合统计 `seen`、`admitted` 及放行后申报值大于后续最低空闲量的 `over`。`discarded`、`unreadable` 分别计丢弃的窗口和其中申报组合数。仅反映显存条件，不包含主机内存、CPU 或竞争顺序，不能当作实际开跑率或 OOM 率。
 
 0.2.21 起 `local.json` 还可写 `gpus_allowed`（`null` 表示全部卡，或卡号列表），在本机替换推送来的卡号集合，例如 `{"gpu_cap": 3, "gpus_allowed": null}` 表示任意 3 张、不固定卡号。推送来的值仍原样写进 `policy.json`、仍决定 policy hash，生效策略中另以 `pushed_gpus_allowed` 给出；controller 之后再推送也只改这个推送值，本地值继续生效。非法值同样按 `gpu_cap: 0` 加 `local_error` 处理，此时推送来的 `gpus_allowed` 照常生效。
 

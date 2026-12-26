@@ -11,7 +11,7 @@ import traceback
 
 from gpu_turbo import kernel
 from gpu_turbo.kernel.lifecycle import claim_deadline, profile_key, suggested_vram
-from . import mps, probe, store
+from . import mps, probe, share_shadow, store
 from .common import acquire, atomic, locked, node_command, read_json, service_env
 from .supervisor import orphan_signal
 
@@ -359,7 +359,7 @@ def extra_cap(db, status, now):
     store.put(db, "gpu_cap_days", dict(sorted(days.items())[-30:]))
 
 
-def tick(db, home):
+def tick(db, home, shadow_input=None):
     with store.transaction(db, True):
         p = store.flush_policy(db, home)
     previous = store.meta(db, "raw", {})
@@ -389,6 +389,10 @@ def tick(db, home):
         status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
         share_cap(db, status, now)
         extra_cap(db, status, now)
+        if shadow_input is not None and (p.get("gpu_cap_share") or {}).get("shadow"):
+            # Capture candidates before grant mutates jobs and appends leases. No second schedule.
+            shadow_input.update(status, jobs=[j.copy() for j in status["jobs"] if j["state"] == "queued"],
+                                gpus=[dict(c, leases=c["leases"][:]) for c in status["gpus"]])
         grant(db, home, status, now)
         count_day(db, status, now)
         if now - store.meta(db, "last_cleanup", 0) >= 3600:
@@ -484,10 +488,13 @@ def serve(home, lock, generation_start):
         wake = home / "wake"
         wake.touch()
         idle_mps = {}
+        observer = share_shadow.Observer()
         while True:
             before = wake.stat().st_mtime_ns
-            status = tick(db, home)
+            shadow_input = {}
+            status = tick(db, home, shadow_input)
             dispatch(db, home, status)
+            observer.observe(db, shadow_input, status["gpus"])
             in_use = {json.loads(row[0]).get("mps") for row in db.execute(
                 "SELECT launch FROM runs WHERE ended_at IS NULL")}
             if status["policy"].get("accelerator") != "npu" and not any(

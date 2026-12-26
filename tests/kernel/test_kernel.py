@@ -118,7 +118,7 @@ class KernelTests(unittest.TestCase):
         sim.step(0)
         sim.submit(job("waiting", 5120, gpus=(3, 3)))
         reason = sim.step(1)["queue"]["waiting"]["blocked_reason"]
-        for message in ("GPU0 exclusive job tenant", "GPU1 external use", "GPU2 disabled by policy",
+        for message in ("GPU0 exclusive job tenant", "GPU1 only one-card jobs", "GPU2 disabled by policy",
                         "GPU3 3392 MiB free", "GPU4 reserved until"):
             self.assertIn(message, reason)
         self.assertNotIn("closed", reason)
@@ -361,12 +361,15 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(self.held(sim), [])
         result = sim.step(600)
         self.assertEqual(self.per_card(sim), {0: 1, 1: 1})
-        reason = result["queue"]["s05"]["blocked_reason"]
+        self.assertIn("GPU0 waiting for GPU memory sample", result["queue"]["s05"]["blocked_reason"])
+        reason = sim.step(601)["queue"]["s05"]["blocked_reason"]
         self.assertIn("GPU0 beside others gtb holds up to 4915 MiB, 915 left", reason)
         self.assertIn("GPU2 2-card cap reached", reason)
         # The same share of a larger card takes more of the same jobs.
         sim = self.share_sim({0: [2000] * 4}, total=49140)
         self.run_sim(sim, 0, 620)
+        self.assertEqual(self.per_card(sim), {0: 1, 1: 1})
+        sim.step(620)
         self.assertEqual(self.per_card(sim), {0: 2, 1: 2})
 
     def test_share_prefers_clean_cards_then_the_least_busy_used_card(self):
@@ -382,7 +385,7 @@ class KernelTests(unittest.TestCase):
             card["util"] = util
         sim.policy["gpu_share_state"]["ts"] = 600
         order = [c["index"] for c in candidates(job("new", 1000), cards, {}, sim.policy, 600)]
-        self.assertEqual(order, [2, 1])  # one more card, the least busy, then what gtb already holds
+        self.assertEqual(order, [1, 2])  # use our own card before opening an external one
         order = [c["index"] for c in candidates(job("new", 1000, light=True), cards, {}, sim.policy, 600)]
         self.assertEqual(order, [1, 2])
 
@@ -397,9 +400,9 @@ class KernelTests(unittest.TestCase):
         self.assertIn("GPU2 memory of others changed within 10 min", reason)
         self.run_sim(sim, 640, 920)
         self.assertEqual(self.held(sim), [0, 2])
-        # On a card gtb already holds, only its own share counts.
+        # A later external spike closes an already leased card to further work.
         cards = [dict(c, external_mib=16000) if c["index"] == 2 else c for c in sim.snapshot()["gpus"]]
-        self.assertEqual(sorted(c["index"] for c in candidates(job("fits", 900), cards, {}, sim.policy, 920)), [0, 2])
+        self.assertEqual(sorted(c["index"] for c in candidates(job("fits", 900), cards, {}, sim.policy, 920)), [0])
         self.assertEqual(candidates(job("over", 1000), cards, {}, sim.policy, 920), [])
         # Only a long gap in the record starts the wait anew.
         for steps, held in (((0, 700), []), ((0, 290, 580, 620), [0, 1])):
@@ -473,9 +476,9 @@ class KernelTests(unittest.TestCase):
         for i, used, util in [(1, 2500, 15), (2, 1000, 15), (3, 1000, 10)]:
             lease = dict(reserved_mib=used, observed_mib=0, exclusive=False)
             cards[i] = classify(dict(cards[i], leases=[lease], util=util), sim.policy)
-        cards[4] = classify(dict(cards[4], external_mib=2048, free_mib=20000), sim.policy)
+        cards[4] = classify(dict(cards[4], external_mib=2048, external=[dict(used_mib=2048)], free_mib=20000), sim.policy)
         cases = [(job("normal"), [0, 3, 1, 2, 4, 5]), (job("light", light=True), [3, 1, 2, 4, 0, 5]),
-                 (job("whole", exclusive=True), [0, 5]), (job("unknown", None), [0, 3, 1, 2, 4, 5]),
+                 (job("whole", exclusive=True), [0, 5]), (job("unknown", None), [0, 3, 1, 2, 5]),
                  (job("retry", retry_gpu_uuid="GPU-3"), [0, 1, 2, 5])]
         for spec, order in cases:
             with self.subTest(job=spec["id"]):
@@ -934,7 +937,8 @@ class KernelTests(unittest.TestCase):
         self.assertEqual([g["job"] for g in sim.step(2)["grants"]], ["second", "first"])
 
     def test_unprofiled_half_threshold(self):
-        sim = Simulator([16000, 16000], policy=dict(vram_margin_mib=0, foreign_headroom_mib=0),
+        sim = Simulator([16000, 16000], policy=dict(vram_margin_mib=0, foreign_headroom_mib=0,
+                                                    clean_threshold_mib=8000),
                         external={0: [7808, 7809]})
         self.assertEqual([g["index"] for g in candidates(job("u", None), sim.snapshot()["gpus"],
                                                          {}, sim.policy, 0)], [0])

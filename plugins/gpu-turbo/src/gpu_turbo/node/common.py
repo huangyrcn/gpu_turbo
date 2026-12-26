@@ -13,7 +13,7 @@ import time
 
 from .query import locked
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536
@@ -170,10 +170,11 @@ def local_limits(home):
         result["gpu_cap_extra"] = extra
     if data.get("gpu_cap_share") is not None:
         share = data["gpu_cap_share"]
-        if cap is None or not isinstance(share, dict) or set(share) - set(SHARE_DEFAULTS):
+        if cap is None or not isinstance(share, dict) or set(share) - set(SHARE_DEFAULTS) - {"shadow"}:
             return broken("invalid gpu_cap_share")
         share = dict(SHARE_DEFAULTS, **share)
-        if not (all(type(v) in (int, float) and v > 0 for v in share.values())
+        if not (all(number(share[k]) and share[k] > 0 for k in SHARE_DEFAULTS)
+                and isinstance(share.get("shadow", False), bool)
                 and share["ours"] <= 1 and share["others"] <= 1):
             return broken("invalid gpu_cap_share")
         result["gpu_cap_share"] = share

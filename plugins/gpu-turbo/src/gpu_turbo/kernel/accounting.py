@@ -46,14 +46,21 @@ def others_mib(card):
     return sum(app["used_mib"] for app in card["external"])
 
 
+def unattributed(card, policy):
+    return card["external_mib"] - others_mib(card) > policy["clean_threshold_mib"]
+
+
 def watch_others(cards, policy, state, now):
     """Advance the `gpu_cap_share` state by one tick: since when other users' memory on a card is steady."""
     # A busy host may take minutes over one tick; only a gap that hides most of the wait starts it anew.
-    if now - state.get("ts", now) > max(2 * SETTLE_S, policy["gpu_cap_share"]["steady_s"] / 2):
+    gap = now - state.get("ts", now)
+    if gap < 0 or gap > max(2 * SETTLE_S, policy["gpu_cap_share"]["steady_s"] / 2):
         state = {}
     steady = {}
     for card in cards:
         if card["healthy"] and with_others(card, policy):
+            if unattributed(card, policy):
+                continue  # a missing process must not establish a steady zero baseline
             used = others_mib(card)
             level, since = state.get("steady", {}).get(card["uuid"], (used, now))
             steady[card["uuid"]] = ([level, since] if abs(used - level) <= STEADY * card["total_mib"]
@@ -61,22 +68,34 @@ def watch_others(cards, policy, state, now):
     return dict(ts=now, steady=steady)
 
 
-def share_room(card, policy):
-    """How much gtb may still add to a card that others use too, and why when that is too little.
+def share_room(card, policy, limits):
+    """Additional allowance on an external card, before subtracting the ordinary VRAM budget.
 
-    Memory that others hold tends to jump while their program starts, so gtb moves onto such a card only
-    when their use is moderate and has been steady for `steady_s`. Whoever came first, gtb's own part stays
-    small, which leaves them room to grow.
+    Use the same checks in the scheduler and in status. The card-count gate applies only on entry.
+    An unobserved lease also covers a grant made earlier in this very scheduling pass.
     """
-    share, total = policy["gpu_cap_share"], card["total_mib"]
-    if not card["leases"]:
+    if not policy["squeeze_foreign"]:
+        return 0, "external sharing disabled"
+    share = policy.get("gpu_cap_share")
+    if limits.room is not None and not card["leases"] and not limits.squeeze:
+        why = "only clean cards open now" if share else "under the card cap only clean cards open"
+        return 0, "external use %d MiB; %s" % (card["external_mib"], why)
+    if unattributed(card, policy):
+        return 0, "external use %d MiB; waiting for GPU process accounting" % card["external_mib"]
+    if share:
+        total = card["total_mib"]
         if card["external_mib"] > share["others"] * total:
             return 0, "others hold %d%% of the card, over %d%%" % (
                 100 * card["external_mib"] / total, round(100 * share["others"]))
         state = policy.get("gpu_share_state") or {}
         level = state.get("steady", {}).get(card["uuid"])
-        if level is None or state["ts"] - level[1] < share["steady_s"]:
+        if (level is None or state["ts"] - level[1] < share["steady_s"]
+                or abs(others_mib(card) - level[0]) > STEADY * total):
             return 0, "memory of others changed within %d min" % (share["steady_s"] // 60)
+    if any(not lease["observed_mib"] for lease in card["leases"]):
+        return 0, "waiting for GPU memory sample of another job on shared card"
+    if not share:
+        return math.inf, None
     ours = sum(max(lease["reserved_mib"], lease["observed_mib"]) for lease in card["leases"])
     room = max(0, int(share["ours"] * total) - ours)
     return room, "beside others gtb holds up to %d MiB, %d left" % (share["ours"] * total, room)
@@ -108,18 +127,12 @@ def card_cap(cards, policy):
 
 def mark_capped(cards, policy):
     limits = card_cap(cards, policy)
-    if limits.room is None:
-        return cards
     result = []
     for card in cards:
         card = classify(dict(card, capped=card["index"] in limits.blocked or not card["leases"]
                              and (limits.room == 0 or not limits.opens(card))), policy)
         if card["class"] == "ext":  # show what jobs can really get beside other users
-            room = 0
-            if policy.get("gpu_cap_share"):
-                room = share_room(card, policy)[0] if card["leases"] or limits.squeeze else 0
-            elif card["leases"]:
-                room = card["sched_free_mib"]
+            room, _ = share_room(card, policy, limits)
             card["sched_free_mib"] = min(card["sched_free_mib"], room)
         result.append(card)
     return result
