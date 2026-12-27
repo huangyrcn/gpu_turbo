@@ -194,6 +194,10 @@ def processes(nonces, gpu_pids, excluded):
                 except KeyError:
                     user = str(uid)
                 result[path.name] = dict(user=user)
+                try:
+                    result[path.name]["start"] = stat_fields(path)[19]
+                except (OSError, IndexError):
+                    pass  # A container may expose the GPU PID but not its /proc entry.
             if uid != os.getuid() or not nonces or pid in excluded:
                 continue
             nonce = nonce_of(pid)
@@ -250,6 +254,21 @@ def run_usage(procs, supervisors, previous, now, ncores):
     return usage, counters
 
 
+def departed_pids(card, previous):
+    """Require both GPU queries to miss the PID and verify that its OS identity is gone."""
+    present = {str(a["pid"]) for a in card["apps"]}
+    for pid, proc in previous.get("processes", {}).items():
+        if pid in present or not proc.get("start"):
+            continue
+        try:
+            if stat_fields(PROC / pid)[19] != proc["start"]:
+                yield pid
+        except (FileNotFoundError, ProcessLookupError):
+            yield pid
+        except (OSError, IndexError):
+            pass  # Let two consecutive consistent GPU samples confirm departure.
+
+
 def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
     backend, smi = detect_backend(p)
     failures = []
@@ -297,6 +316,10 @@ def measure(p, previous, runs, excluded, mps_root=None, supervisors=None):
     with (PROC / "stat").open() as counters:
         stat = kernel.parse_stat(counters.readline(), os.cpu_count())
     reaped = supervisor_counters(supervisors or {})
+    if (p.get("gpu_cap_share") or {}).get("peak"):
+        previous_peaks = p.get("gpu_share_state", {}).get("peaks", {})
+        for c in cards:
+            c["departed"] = list(departed_pids(c, previous_peaks.get(c["uuid"], {})))
     procs = processes({r["nonce"] for r in runs}, {a["pid"] for c in cards for a in c["apps"]}, excluded)
     mem = kernel.parse_meminfo((PROC / "meminfo").read_text())
     memory_health(mem, previous.get("mem", {}), time.time())

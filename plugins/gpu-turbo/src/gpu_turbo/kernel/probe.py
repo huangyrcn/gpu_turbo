@@ -92,7 +92,16 @@ def parse_gpus(apps1, gpu, apps2, pmon, previous=()):
         cards[index] = dict(index=index, uuid=uuid, name=name,
                             total_mib=total or None, used_mib=used, free_mib=free, util=util,
                             healthy=healthy and uuid not in bad and apps1 is not None and apps2 is not None)
-    return _complete_cards(cards, by_index, by_uuid, first, second, utils)
+    result = _complete_cards(cards, by_index, by_uuid, first, second, utils)
+    # The lower reading offsets GTB reservations. Keep the upper one separately
+    # so the external peak also covers a short allocation between the queries.
+    for card in result:
+        for app in card["apps"]:
+            key = (card["uuid"], app["pid"])
+            high = max(first.get(key, 0), second.get(key, 0))
+            if high > app["used_mib"]:
+                app["high_mib"] = high
+    return result
 
 
 def _complete_cards(cards, by_index, by_uuid, first, second, utils):

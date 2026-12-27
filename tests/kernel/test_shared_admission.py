@@ -150,3 +150,56 @@ class RollingPeak(unittest.TestCase):
         result = self.sim.step(122)
         self.assertIn("external peak 15000 MiB, 264 MiB free", result["queue"]["c"]["blocked_reason"])
         self.assertEqual(mark_capped(self.sim.snapshot()["gpus"], self.p)[0]["sched_free_mib"], 264)
+
+    def processes(self, ts, readings, departed=(), extra=0):
+        import json
+        apps = [dict(pid=pid, start=start, used_mib=mib) for pid, start, mib in readings]
+        used = sum(a["used_mib"] for a in apps) + extra
+        c = dict(self.card, external=apps, used_mib=used, free_mib=24576-192-used,
+                 external_mib=used, departed=[str(pid) for pid in departed])
+        state = watch_others([c], self.p, self.p.get("gpu_share_state", {}), ts)
+        self.p["gpu_share_state"] = json.loads(json.dumps(state))
+        return mark_capped([c], self.p)[0]["sched_free_mib"]
+
+    def test_independent_highs_exit_and_expiration(self):
+        self.processes(0, [(1, '1', 11000), (2, '2', 4000)])
+        self.processes(60, [(1, '1', 5000), (2, '2', 9500)])
+        free = 24576 - 192 - 5120
+        self.assertEqual(self.processes(120, [(1, '1', 5000), (2, '2', 4000)]), 0)
+        self.assertEqual(self.processes(121, [(2, '2', 4000)], [1]), free - 9500)
+        self.assertEqual(self.processes(181, [(2, '2', 4000)]), free - 4000)
+
+    def test_missing_pid_needs_confirmation_and_reattachment_keeps_high(self):
+        pair = [(1, None, 11000), (2, None, 4000)]
+        self.processes(0, pair)
+        self.processes(100, pair)
+        full = 24576 - 192 - 5120 - 15000
+        self.assertEqual(self.processes(120, pair[1:]), full)
+        self.assertEqual(self.processes(121, [(1, None, 2000), pair[1]]), full)
+        self.assertFalse(self.processes(122, pair[1:], extra=3000))
+        self.assertEqual(self.processes(123, pair[1:]), full)
+        self.assertEqual(self.processes(124, pair[1:]), full + 11000)
+
+    def test_recycled_pid_restarts_brief_hold_and_not_window(self):
+        self.processes(0, [(3, '100', 17000)])
+        self.processes(110, [(3, None, 17000)])
+        self.assertFalse(self.processes(120, [(3, '200', 5000)]))
+        self.assertFalse(self.processes(179, [(3, '200', 5000)]))
+        self.assertEqual(self.processes(180, [(3, '200', 5000)]), 24576-192-5120-5000)
+
+    def test_upgrade_keeps_prior_window_and_fallback(self):
+        old = dict(since=0, good=110, bad=False, hold=0, total=24576, baseline=15000,
+                   history=[[110, 15000]], pids=[1, 2])
+        self.p['gpu_share_state'] = dict(ts=110, window=120, peaks={'GPU-0': old})
+        value = self.processes(120, [(1, '1', 8000), (2, '2', 4000)])
+        self.assertEqual(value, 24576-192-5120-15000)
+        self.assertEqual(self.processes(121, [(2, '2', 4000)], [1]), 24576-192-5120-4000)
+
+    def test_external_high_does_not_offset_own_reservations(self):
+        from gpu_turbo.kernel import parse_gpus, account_gpus
+        raw = parse_gpus("GPU-0,1,12000", "0,GPU-0,card,24576,10000,14384,90", "GPU-0,1,10000", "")
+        c, = account_gpus(raw, [], {"1": dict(start="123")}, {}, self.p)
+        app, = c["external"]
+        self.assertEqual((app["start"], app["used_mib"], app["high_mib"]), ("123", 10000, 12000))
+        s = watch_others([c], self.p, {}, 0)
+        self.assertEqual(s["peaks"]["GPU-0"]["peak_mib"], 12000)

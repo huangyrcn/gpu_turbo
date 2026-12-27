@@ -266,7 +266,10 @@ def account_gpus(cards, leases, processes, active_nonces, policy):
             if job in by_job:
                 owned.setdefault(job, []).append(app)
             else:
-                external.append(dict(pid=pid, user=process.get("user"), used_mib=app["used_mib"]))
+                item = dict(pid=pid, user=process.get("user"), used_mib=app["used_mib"])
+                if (policy.get("gpu_cap_share") or {}).get("peak"):
+                    item.update(start=process.get("start"), high_mib=app.get("high_mib", app["used_mib"]))
+                external.append(item)
         if card["healthy"]:
             for job, lease in by_job.items():
                 # 掉卡时已关闭共卡；第一次读回容量就补足整卡预留。

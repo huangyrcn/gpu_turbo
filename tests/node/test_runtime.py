@@ -717,6 +717,17 @@ class RuntimeTests(unittest.TestCase):
         nonce, = self.db.execute("SELECT nonce FROM runs").fetchone()
         self.assertNotIn(str(pid), probe.processes({nonce}, set(), set()))
 
+    def test_departure_checks_process_birth_and_gpu_presence(self):
+        pid = os.getpid()
+        birth = probe.processes(set(), {pid}, set())[str(pid)]["start"]
+        former = dict(processes={str(pid): dict(start=birth), "99999999": dict(start="1"),
+                                 "99999998": dict(start=None)})
+        self.assertEqual(list(probe.departed_pids(dict(apps=[]), former)), ["99999999"])
+        former["processes"][str(pid)]["start"] = "different"
+        self.assertEqual(list(probe.departed_pids(dict(apps=[dict(pid=99999999)]), former)), [str(pid)])
+        with patch.object(probe, "stat_fields", side_effect=PermissionError):
+            self.assertFalse(list(probe.departed_pids(dict(apps=[]), former)))
+
     def test_gpu_ancestry_stops_at_ownership_boundaries(self):
         proc = self.home / "proc"
         proc.mkdir()
