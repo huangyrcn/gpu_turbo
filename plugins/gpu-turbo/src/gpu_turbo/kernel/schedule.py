@@ -36,7 +36,36 @@ def _share_block(job, need, card, limits, policy):
     return reason if need > room else None
 
 
-def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
+def _load(card):
+    avg = card.get("util_avg_120s")
+    return card["util"] if avg is None else avg
+
+
+def _rotation_target(cards, policy):
+    """At the base cap, spare one mixed GPU if the empty GPU cannot be opened."""
+    extra = policy.get("gpu_cap_extra")
+    state = policy.get("gpu_cap_state") or {}
+    floor = policy.get("gpu_cap")
+    if (not floor or not extra or not policy.get("gpu_cap_share") or state.get("draining")
+            or state.get("cap") != floor or state.get("leased") != floor):
+        return None
+    ready = set(state.get("ready", ()))
+    if not (0 < len(ready) <= extra["keep_empty"][0]):
+        return None
+    # A read-only simulation may have a newer probe than the cap snapshot.
+    if sum(bool(c["leases"]) for c in cards) != floor:
+        return None
+    if not any(c["uuid"] in ready and classify(dict(c, capped=False), policy)["class"] == "clean"
+               for c in cards):
+        return None
+    mixed = [c for c in cards if c["leases"] and c["class"] == "ext" and _load(c) is not None]
+    if len(mixed) < 2:
+        return None
+    # Fewer resident jobs can finish sooner. Break ties towards the busier card.
+    return min(mixed, key=lambda c: (len(c["leases"]), -_load(c), c["index"]))["uuid"]
+
+
+def candidates(job, cards, profiles, policy, now, pack=False, extra=False, defer=None):
     need = request_mib(job, profiles)
     res = job["res"]
     retry = job["retry_gpu_uuid"]
@@ -71,8 +100,7 @@ def candidates(job, cards, profiles, policy, now, pack=False, extra=False):
     reserved = clean[slots:] if now - job["arrived_at"] >= policy["reserve_patience_s"] else []
 
     def fit_order(card):
-        avg = card.get("util_avg_120s")
-        return (card["util"] if avg is None else avg), card["sched_free_mib"], card["index"]
+        return card["uuid"] == defer, _load(card), card["sched_free_mib"], card["index"]
 
     shared = sorted(own, key=fit_order) + sorted(ext, key=fit_order)
     if need is not None and retry is None and (pack or res["light"]):
@@ -196,6 +224,33 @@ def requested_cpus(job, snapshot):
 
 
 def schedule(state, snapshot, policy, now, inspect_job=None):
+    plan = _schedule(state, snapshot, policy, now, inspect_job, None)
+    if not plan["grants"]:
+        return plan
+    target = _rotation_target(snapshot["gpus"], policy)
+    if target is None:
+        return plan
+
+    def adds_to_target(result):
+        return any(l["gpu_uuid"] == target for g in result["grants"] for l in g["leases"])
+
+    if not adds_to_target(plan):
+        return plan
+    # A different first fit could consume a later job's only slot. Compare whole
+    # passes on the same snapshot; only the returned plan is committed.
+    alternative = _schedule(state, snapshot, policy, now, inspect_job, target)
+
+    def allocations(result):
+        return [(g["job"], g["cpus"], g["mem_mib"],
+                 [(l["total_mib"], l["reserved_mib"]) for l in g["leases"]]) for g in result["grants"]]
+
+    if (adds_to_target(alternative) or allocations(alternative) != allocations(plan)
+            or alternative["drains"] != plan["drains"]):
+        return plan
+    return alternative
+
+
+def _schedule(state, snapshot, policy, now, inspect_job, defer):
     jobs = state["jobs"]
     profiles = state["profiles"]
     last = dict(state["last_grant_at"])
@@ -291,7 +346,7 @@ def schedule(state, snapshot, policy, now, inspect_job=None):
         if reason is None and minimum:
             # 即使整卡任务排在后面，也要为它尽量保留干净卡。
             pack = jid not in whole_jobs and not res["light"] and whole_blocked()
-            picks = candidates(job, cards.values(), profiles, policy, now, pack=pack)
+            picks = candidates(job, cards.values(), profiles, policy, now, pack=pack, defer=defer)
             if len(picks) < minimum:
                 reason = _gpu_reason(job, need, cards.values(), picks, policy, now)
                 bypassed[jid] = shape
