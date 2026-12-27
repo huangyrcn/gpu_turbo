@@ -21,7 +21,10 @@ class TransportTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        env = patch.dict(os.environ, PATH=tmp.name + os.pathsep + os.environ["PATH"], HOME=tmp.name)
+        # The SSH stub shares HOME with the client. Keep its simulated node
+        # state separate from the controller's local channel locks.
+        env = patch.dict(os.environ, PATH=tmp.name + os.pathsep + os.environ["PATH"], HOME=tmp.name,
+                         GPU_TURBO_CTL_HOME=str(self.root / "controller"))
         env.start()
         self.addCleanup(env.stop)
         self.t = Transport(dict(hosts=dict(h=dict(ssh=["primary", "backup"]))))
