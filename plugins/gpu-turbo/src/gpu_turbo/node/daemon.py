@@ -277,7 +277,12 @@ def reconcile_run(db, home, status, raw, nonces, j, r, seen, utils, now):
 
 
 def reconcile_queue(db, p, now, jobs):
-    states = dict(db.execute("SELECT id,state FROM jobs")) if any(j["state"] == "held" for j in jobs) else {}
+    states = {j["id"]: j["state"] for j in jobs}
+    for job in jobs:
+        if job["state"] == "held":
+            for parent in job["after"]:
+                if parent not in states:
+                    states[parent] = db.execute("SELECT state FROM jobs WHERE id=?", (parent,)).fetchone()[0]
     for j in jobs:
         if j["state"] not in ("held", "granted"):
             continue
@@ -497,6 +502,7 @@ def serve(home, lock, generation_start):
         lock.write(str(os.getpid()))
         lock.flush()
         store.index_active_runs(db)
+        store.index_history(db)
         # daemon 离线期间没有采样，不能把这段时间记在上一次的卡状态上。
         db.execute("DELETE FROM meta WHERE key='day_sample'")
         (home / "snapshot.json").unlink(missing_ok=True)

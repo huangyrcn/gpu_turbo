@@ -319,23 +319,58 @@ def package_hash():
     return content_hash()
 
 
+def recent_jobs(db, filters, limit):
+    # Rank compact index entries first. Only decode the selected job payloads.
+    # Preserve the previous timestamp fallback after event retention and rowid
+    # tie-break, including a reserve job with more than one finish event.
+    if store.indexed(db, "jobs_history"):
+        where = [store.PAST]
+        args = []
+        for field, expr in store.HISTORY_KEYS.items():
+            if field in filters:
+                where.append(expr + " IS ?")
+                args.append(filters[field])
+        sql = ("SELECT id,coalesce((SELECT max(ts) FROM events WHERE job=jobs.id AND "
+               + store.TERMINAL_EVENT + ")," + store.FALLBACK_TIME + ") AS ended "
+               "FROM jobs INDEXED BY jobs_history WHERE " + " AND ".join(where)
+               + " ORDER BY ended DESC,rowid ASC LIMIT ?")
+        return [dict(store.jobs(db, "WHERE id=?", (jid,))[0], ended_at=end)
+                for jid, end in db.execute(sql, args + [min(limit, 2**63 - 1)])]
+    ended = dict(db.execute("SELECT job,max(ts) FROM events WHERE " + store.TERMINAL_EVENT + " GROUP BY job"))
+    past = [j for j in store.jobs(db, "WHERE " + store.PAST) if all(j[k] == v for k, v in filters.items())]
+    for j in past:
+        j["ended_at"] = ended.get(j["id"], j.get("last_end", j["enqueued_at"]))
+    return sorted(past, key=lambda j: j["ended_at"], reverse=True)[:limit]
+
+
+def dependents(db, jid):
+    if store.indexed(db, "jobs_after"):
+        sql = ("SELECT id,json_extract(data,'$.after') FROM jobs INDEXED BY jobs_after WHERE "
+               + store.HAS_PARENTS + " ORDER BY rowid")
+        return [child for child, parents in db.execute(sql) if jid in json.loads(parents)]
+    candidates = store.jobs(db, "WHERE data LIKE ?", ("%" + json.dumps(jid) + "%",))
+    return [other["id"] for other in candidates if jid in other["after"]]
+
+
 def list_jobs(db, a):
     history = a.get("history", 0)
     check(type(history) is int and history >= 0, "invalid history")
-    rows = store.jobs(db, "" if a.get("all") or history else "WHERE state IN " + store.LIVE)
-    rows = [j for j in rows if all(j[k] == a[k] for k in ("session", "project", "group") if k in a)]
+    filters = {k: a[k] for k in store.HISTORY_FIELDS if k in a}
+    clause = "" if a.get("all") and not history else "WHERE state IN " + store.LIVE
+    rows = [j for j in store.jobs(db, clause) if all(j[k] == v for k, v in filters.items())]
     if history:
-        ended = dict(db.execute("SELECT job,max(ts) FROM events WHERE kind IN "
-                                "('job.finished','job.cancelled','lease.expired','job.moved') GROUP BY job"))
-        past = [j for j in rows if j["state"] not in store.LIVE_STATES]
-        for j in past:
-            j["ended_at"] = ended.get(j["id"], j.get("last_end", j["enqueued_at"]))
-        rows = [j for j in rows if j["state"] in store.LIVE_STATES]
-        rows.extend(sorted(past, key=lambda j: j["ended_at"], reverse=True)[:history])
-    if a.get("details"):
+        rows.extend(recent_jobs(db, filters, history))
+    if a.get("details") and history and store.indexed(db, "leases_job"):
+        for j in rows:
+            if j.get("granted_at") is not None:
+                sql = "SELECT data FROM leases WHERE job_id=? AND granted_at=? ORDER BY rowid"
+                for data, in db.execute(sql, (j["id"], j["granted_at"])):
+                    j.setdefault("allocation", []).append(json.loads(data))
+    elif a.get("details"):
+        # A request for all jobs without history still needs only active leases.
         by_id = {j["id"]: j for j in rows}
-        for jid, data in db.execute("SELECT job_id,data FROM leases " +
-                                    ("" if history else "WHERE released_at IS NULL ") + "ORDER BY granted_at"):
+        clause = "" if history else "WHERE released_at IS NULL "
+        for jid, data in db.execute("SELECT job_id,data FROM leases " + clause + "ORDER BY granted_at"):
             j = by_id.get(jid)
             if j is not None:
                 lease = json.loads(data)
@@ -429,9 +464,7 @@ def read_op(db, home, op, a, p):
             for r in runs:
                 del r["nonce"], r["launch"]
                 r["peaks"] = json.loads(r["peaks"])
-            candidates = store.jobs(db, "WHERE data LIKE ?", ("%" + json.dumps(j["id"]) + "%",))
-            dependents = [other["id"] for other in candidates if j["id"] in other["after"]]
-            return dict(job=j, runs=runs, leases=ls, dependents=dependents)
+            return dict(job=j, runs=runs, leases=ls, dependents=dependents(db, j["id"]))
         if op == "report":
             since = a.get("since", 0)
             check(number(since), "invalid since")

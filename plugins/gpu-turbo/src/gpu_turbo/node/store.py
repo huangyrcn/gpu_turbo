@@ -42,6 +42,35 @@ def index_active_runs(db):
                   WHERE ended_at IS NULL OR state='starting'""")
 
 
+TERMINAL_EVENT = "kind IN ('job.finished','job.cancelled','lease.expired','job.moved')"
+HAS_PARENTS = "json_array_length(data,'$.after')>0"
+PAST = "state NOT IN " + LIVE
+HISTORY_FIELDS = ("project", "session", "group")
+HISTORY_KEYS = {k: "json_extract(data,'$." + k + "')" for k in HISTORY_FIELDS}
+FALLBACK_TIME = "coalesce(json_extract(data,'$.last_end'),json_extract(data,'$.enqueued_at'))"
+
+
+def index_history(db):
+    # One transaction per index, never in a read RPC or the scheduling loop.
+    db.execute("CREATE INDEX IF NOT EXISTS events_ts ON events(ts)")
+    db.execute("CREATE INDEX IF NOT EXISTS events_end ON events(job,ts) WHERE " + TERMINAL_EVENT)
+    db.execute("CREATE INDEX IF NOT EXISTS leases_job ON leases(job_id,granted_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS runs_expiry ON runs(ended_at,run_id,log) WHERE ended_at IS NOT NULL")
+    # SQLite builds without JSON can still serve the original v4 schema.
+    try:
+        db.execute("SELECT json_array_length('[]'),json_extract('{}','$.project')")
+    except sqlite3.OperationalError:
+        return
+    db.execute("CREATE INDEX IF NOT EXISTS jobs_after ON jobs(id,json_extract(data,'$.after')) WHERE "
+               + HAS_PARENTS)
+    keys = list(HISTORY_KEYS.values()) + [FALLBACK_TIME, "id"]
+    db.execute("CREATE INDEX IF NOT EXISTS jobs_history ON jobs(" + ",".join(keys) + ") WHERE " + PAST)
+
+
+def indexed(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone() is not None
+
+
 def connect(home):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(str(home / "state.db"), timeout=30, isolation_level=None)
