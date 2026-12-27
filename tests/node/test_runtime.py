@@ -1416,6 +1416,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("gpu_cap", p)
         self.assertTrue(p["gpu_cap_share"]["peak"])
 
+    def test_live_startup_allows_one_more_job_after_grace(self):
+        self.gpus([4096], apps="GPU-0, 9999999, 4096")
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_share=dict(peak=True, ours=1, others=1, steady_s=1)))
+        self.ensure_online()
+        res = dict(gpus=[1, 1], vram_mib=2048, fixed_vram=True, cpus=1)
+        self.submit(self.spec("a", "sleep 60", res=res))
+        self.reaches("a", "running")
+        self.submit(self.spec("b", "sleep 60", res=res), self.spec("c", "sleep 60", res=res))
+        self.until(lambda: self.call("status")["gpus"][0]["startup_checks"].get("a") == "warming")
+        self.assertEqual(self.state("b"), "queued")
+        self.db.execute("UPDATE runs SET started_at=started_at-31 WHERE job_id='a'")
+        self.until(lambda: sum(self.state(j) == "running" for j in "bc") == 1)
+        snap = self.call("status")["gpus"][0]
+        self.assertEqual(len(snap["leases"]), 2)
+        self.assertEqual(snap["sched_free_mib"], 0)
+        self.assertEqual(snap["startup_checks"]["a"], "ready")
+
     def test_peak_window_dispatch_and_local_policy(self):
         self.gpus([4096], apps="GPU-0, 9999999, 4096")
         atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_share=dict(peak=True, steady_s=1)))

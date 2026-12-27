@@ -1,6 +1,6 @@
 {
   "name": "gpu-turbo",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "GPU and CPU job scheduling over SSH. Explicit commands and read-only monitoring.",
   "skills": "./skills/"
 }

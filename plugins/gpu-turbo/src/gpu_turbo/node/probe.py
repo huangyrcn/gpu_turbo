@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from gpu_turbo import kernel
-from gpu_turbo.kernel.accounting import ACTIVE
+from gpu_turbo.kernel.accounting import ACTIVE, startup_checks
 from gpu_turbo.kernel.schedule import requested_cpus
 from . import mps, store
 from .common import VERSION, detect_backend, locked, read_json
@@ -367,6 +367,8 @@ def snapshot(db, home, p, raw):
                      mps=j["id"] in on_mps, fixed_vram=j["res"].get("fixed_vram", False),
                      elastic=not lease["exclusive"] and kernel.elastic_vram(j, profiles, p))
     gpus = kernel.account_gpus(raw["cards"], leases, raw["procs"], nonces, p)
+    if (p.get("gpu_cap_share") or {}).get("peak"):
+        startup_checks(gpus, by_id, profiles, raw["ts"])
     drains = store.meta(db, "drains", {})
     gpus = [kernel.classify(dict(g, drain_job=drains.get(g["uuid"])), p) for g in gpus]
     gpus = kernel.mark_capped(gpus, p)

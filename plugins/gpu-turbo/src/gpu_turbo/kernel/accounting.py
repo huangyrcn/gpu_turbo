@@ -71,6 +71,54 @@ def watch_others(cards, policy, state, now):
     return dict(ts=now, steady=steady)
 
 
+STARTUP_GRACE_S = 30
+
+
+def startup_check(job, lease, profile, sampled_at):
+    """Only trust this sample's live batch, never a persisted grant or a vanished GPU process."""
+    started = lease.get("started_at")
+    if (job["state"] != "running" or job["kind"] != "batch" or job.get("intent")
+            or job.get("retry_gpu_uuid") or job["gpus"] != [lease["gpu_index"]]
+            or lease.get("mps") or lease["exclusive"] or started is None):
+        return "unconfirmed"
+    if not job.get("observed_rss_mib") or "observed_cpus" not in job:
+        return "unconfirmed"
+    if sampled_at - started < STARTUP_GRACE_S:
+        return "warming"
+    # Old profiles combined failed and successful runs. Only a positive successful
+    # run can vouch for a non-fixed request. Check *all* recent peaks for overruns.
+    declared = job.get("declared_vram_mib")
+    if (not declared or lease["reserved_mib"] < declared or lease.get("shrunk")
+            or profile.get("no_shrink") or profile.get("startup_failed")):
+        return "unverified"
+    peak_mib = max(profile.get("peaks") or [0])
+    if peak_mib > declared:
+        return "unverified"
+    if lease.get("fixed_vram"):
+        return "ready"
+    if profile.get("startup_project") == job["project"] and peak_mib and declared * 10 >= peak_mib * 11:
+        return "ready"
+    return "unverified"
+
+
+def startup_checks(cards, jobs, profiles, sampled_at):
+    # These annotations belong to the current snapshot only. A new grant in
+    # schedule() cannot pass this check until the next live process sample.
+    for card in cards:
+        checks = {}
+        for lease in card["leases"]:
+            if lease["observed_mib"]:
+                continue
+            jid = lease["job"]
+            if lease.get("peak_mib"):
+                checks[jid] = "disappeared"
+            elif jid in card.get("gpu_pending", ()):
+                checks[jid] = "sampling"
+            else:
+                checks[jid] = startup_check(jobs[jid], lease, profiles.get(lease["profile"], {}), sampled_at)
+        card["startup_checks"] = checks
+
+
 def share_room(card, policy, limits):
     """Additional allowance on an external card, before subtracting the ordinary VRAM budget.
 
@@ -95,8 +143,16 @@ def share_room(card, policy, limits):
         if not share.get("peak") and (level is None or state["ts"] - level[1] < share["steady_s"]
                 or abs(others_mib(card) - level[0]) > STEADY * total):
             return 0, "memory of others changed within %d min" % (share["steady_s"] // 60)
-    if any(not lease["observed_mib"] for lease in card["leases"]):
-        return 0, "waiting for GPU memory sample of another job on shared card"
+    pending = [l for l in card["leases"] if not l["observed_mib"]]
+    if pending:
+        reason = "waiting for GPU memory sample of another job on shared card"
+        if not share or not share.get("peak"):
+            return 0, reason
+        if len(pending) > 1:
+            return 0, reason + " (multiple)"
+        check = card.get("startup_checks", {}).get(pending[0]["job"], "unconfirmed")
+        if check != "ready":
+            return 0, reason + " (" + check + ")"
     if not share:
         return math.inf, None
     ours = sum(max(lease["reserved_mib"], lease["observed_mib"]) for lease in card["leases"])
@@ -270,6 +326,9 @@ def account_gpus(cards, leases, processes, active_nonces, policy):
                 if (policy.get("gpu_cap_share") or {}).get("peak"):
                     item.update(start=process.get("start"), high_mib=app.get("high_mib", app["used_mib"]))
                 external.append(item)
+        if owned:
+            card["gpu_pending"] = [jid for jid, apps_on_card in owned.items()
+                                   if not sum(app["used_mib"] for app in apps_on_card)]
         if card["healthy"]:
             for job, lease in by_job.items():
                 # 掉卡时已关闭共卡；第一次读回容量就补足整卡预留。

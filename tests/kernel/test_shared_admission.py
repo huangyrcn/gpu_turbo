@@ -92,6 +92,70 @@ class SharedAdmission(unittest.TestCase):
         self.assertFalse(candidates(job("c", free + 1), [card], {}, sim.policy, 61))
 
 
+class StartupAdmission(unittest.TestCase):
+    def warm(self, fixed=True, profile=None, seconds=30, **changes):
+        from gpu_turbo.kernel.accounting import startup_checks
+        sim = Simulator(policy=dict(gpu_cap=1, foreign_headroom_mib=4608,
+                                    gpu_cap_share=dict(ours=1., others=1., steady_s=60, peak=True)),
+                        external={0: [15000]})
+        sim.submit(job("a", 2048, fixed_vram=fixed), duration=1000, curve=(0,))
+        sim.step(0)
+        sim.step(60)
+        sim.now = 60 + seconds
+        sim.jobs["a"].update(declared_vram_mib=2048, observed_cpus=0., observed_rss_mib=40,
+                             gpus=[0], run="r")
+        sim.jobs["a"].update(changes)
+        sim.leases[0].update(started_at=60)
+        sim.profiles["p/a"] = profile or {}
+        cards = sim.snapshot()["gpus"]
+        cards[0].pop("gpu_pending", None)  # no CUDA process, unlike simulator's zero-sized process
+        startup_checks(cards, sim.jobs, sim.profiles, sim.now)
+        sim.policy["gpu_share_state"] = watch_others(cards, sim.policy, sim.policy["gpu_share_state"], sim.now)
+        return sim, cards
+
+    def test_full_reservation_and_only_one_addition(self):
+        for fixed, history in [(True, {}), (False, dict(peaks=[1800], startup_project="p"))]:
+            sim, cards = self.warm(fixed, history)
+            free = 24576 - 192 - 15000 - 5120 - 2048
+            self.assertEqual(mark_capped(cards, sim.policy)[0]["sched_free_mib"], free)
+            self.assertFalse(candidates(job("big", free+1), cards, {}, sim.policy, sim.now))
+            snap = dict(sim.snapshot(), gpus=cards)
+            result = schedule(dict(jobs=[sim.jobs["a"], job("b", 512), job("c", 512)],
+                                   profiles=sim.profiles, last_grant_at={}), snap, sim.policy, sim.now)
+            self.assertEqual([g["job"] for g in result["grants"]], ["b"])
+            self.assertIn("(multiple)", result["queue"]["c"]["blocked_reason"])
+            snap["mem"]["pause_reason"] = "memory pressure"
+            result = schedule(dict(jobs=[job("d")], profiles={}, last_grant_at={}), snap, sim.policy, sim.now)
+            self.assertIn("memory pressure", result["queue"]["d"]["blocked_reason"])
+
+    def test_unverified_or_missing_usage_blocks(self):
+        cases = [dict(seconds=29), dict(fixed=False), dict(fixed=False, profile=dict(peaks=[1200])),
+                 dict(fixed=False, profile=dict(peaks=[2000], startup_project="p")),
+                 dict(fixed=False, profile=dict(peaks=[1000], startup_project="q")),
+                 dict(profile=dict(startup_failed=True)), dict(profile=dict(no_shrink=True)),
+                 dict(profile=dict(peaks=[2050])), dict(observed_rss_mib=0), dict(state="orphaned"),
+                 dict(kind="reserve"), dict(retry_gpu_uuid="GPU-1"), dict(declared_vram_mib=None),
+                 dict(gpus=[0, 1]), dict(intent="cancelled")]
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                sim, cards = self.warm(**kwargs)
+                self.assertFalse(candidates(job("b"), cards, {}, sim.policy, sim.now))
+                self.assertEqual(mark_capped(cards, sim.policy)[0]["sched_free_mib"], 0)
+
+    def test_partial_sample_disappeared_process_and_growth(self):
+        from gpu_turbo.kernel.accounting import startup_checks
+        sim, cards = self.warm()
+        for peak, pending, why in [(0, ["a"], "sampling"), (500, [], "disappeared")]:
+            cards[0]["leases"][0]["peak_mib"] = peak
+            cards[0]["gpu_pending"] = pending
+            startup_checks(cards, sim.jobs, sim.profiles, sim.now)
+            self.assertEqual(cards[0]["startup_checks"]["a"], why)
+            self.assertFalse(candidates(job("b"), cards, {}, sim.policy, sim.now))
+        sim, cards = self.warm()
+        sim.policy["gpu_share_state"]["peaks"]["GPU-0"]["hold"] = sim.now + 1
+        self.assertFalse(candidates(job("b"), cards, {}, sim.policy, sim.now))
+
+
 class RollingPeak(unittest.TestCase):
     def setUp(self):
         self.sim = Simulator(policy=dict(gpu_cap=1, foreign_headroom_mib=4608,

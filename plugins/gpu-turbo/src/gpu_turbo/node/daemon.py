@@ -120,7 +120,10 @@ def finish(db, j, r, state, reason, code, end, status, launch_failed=False):
         outcome = kernel.oom_outcome(retry, victim["gpu_uuid"], cards, status["profiles"], p)
         if j["kind"] == "batch":
             j.update(outcome["job"])
-        profile_updates(db, status, outcome["profiles"])
+        key = profile_key(j)
+        updates = outcome["profiles"]
+        updates[key] = dict(updates.get(key, status["profiles"].get(key, {})), startup_failed=True)
+        profile_updates(db, status, updates)
         for l in outcome["leases"]:
             store.save_lease(db, l)
             for other in next(c["leases"] for c in cards if c["uuid"] == l["gpu_uuid"]):
@@ -131,7 +134,13 @@ def finish(db, j, r, state, reason, code, end, status, launch_failed=False):
     elif state in ("succeeded", "failed") and mine and not launch_failed:
         key = profile_key(j)
         samples = [dict(peak_mib=v) for v in data["peak_mib"]]
-        profile_updates(db, status, {key: kernel.record_peak(status["profiles"].get(key, {}), samples)})
+        profile = kernel.record_peak(status["profiles"].get(key, {}), samples)
+        profile.pop("startup_project", None)
+        profile["startup_failed"] = state != "succeeded"
+        if (state == "succeeded" and j["kind"] == "batch" and len(mine) == 1
+                and data["peak_mib"][0] > 0):
+            profile["startup_project"] = j["project"]
+        profile_updates(db, status, {key: profile})
     if j["kind"] == "reserve" and j.get("intent"):
         j["state"] = j["intent"]
         store.release(db, j, end)
@@ -389,6 +398,9 @@ def tick(db, home, shadow_input=None, load_history=None):
         for c in status["gpus"]:
             c["leases"] = [l for l in c["leases"] if jobs[l["job"]]["state"] != "expired"]
         status.update(kernel.account_host(raw["cpu"], raw["mem"], status["jobs"], p, raw["ts"]))
+        if (p.get("gpu_cap_share") or {}).get("peak"):
+            # Exits and orphan transitions may have changed both the job and the profile.
+            probe.startup_checks(status["gpus"], jobs, status["profiles"], raw["ts"])
         share_cap(db, status, now)
         extra_cap(db, status, now)
         if shadow_input is not None and (p.get("gpu_cap_share") or {}).get("shadow"):
