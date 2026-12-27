@@ -503,6 +503,7 @@ def serve(home, lock, generation_start):
         lock.flush()
         store.index_active_runs(db)
         store.index_history(db)
+        store.index_dependencies(db)
         # daemon 离线期间没有采样，不能把这段时间记在上一次的卡状态上。
         db.execute("DELETE FROM meta WHERE key='day_sample'")
         (home / "snapshot.json").unlink(missing_ok=True)

@@ -13,7 +13,7 @@ import time
 
 from .query import locked
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 WATCH_BATCH = 256
 WATCH_SECONDS = 5
 LOG_CHUNK = 65536

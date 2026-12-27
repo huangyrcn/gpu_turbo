@@ -344,6 +344,10 @@ def recent_jobs(db, filters, limit):
 
 
 def dependents(db, jid):
+    if store.meta(db, "dependency_index_v1"):
+        return [row[0] for row in db.execute(
+            "SELECT d.child FROM job_dependencies d CROSS JOIN jobs j "
+            "WHERE d.parent=? AND j.id=d.child ORDER BY j.rowid", (jid,))]
     if store.indexed(db, "jobs_after"):
         sql = ("SELECT id,json_extract(data,'$.after') FROM jobs INDEXED BY jobs_after WHERE "
                + store.HAS_PARENTS + " ORDER BY rowid")

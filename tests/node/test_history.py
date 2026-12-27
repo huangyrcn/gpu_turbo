@@ -47,6 +47,30 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(rpc.list_jobs(db, dict(history=1))["jobs"]), 1)
         self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 6)
 
+    def test_dependency_lookup_online_backfill_and_new_submissions(self):
+        db = self.db
+        store.index_history(db)
+        if not store.indexed(db, "jobs_after"):
+            self.skipTest("SQLite JSON disabled")
+        store.index_dependencies(db)
+        store.index_dependencies(db)
+        self.assertEqual(rpc.dependents(db, "one"), ["two", "three"])
+        db.execute("INSERT INTO jobs VALUES ('late','held','{}')")
+        db.execute("UPDATE jobs SET data=? WHERE id='late'", (json.dumps({"after":["one","one"]}),))
+        db.execute("INSERT INTO jobs VALUES ('direct','held',?)", (json.dumps({"after":["late"]}),))
+        self.assertEqual(rpc.dependents(db, "late"), ["direct"])
+        store.put(db, "dependency_index_v1", False)
+        self.assertEqual(rpc.dependents(db, "one"), ["two", "three", "late"])
+        store.index_dependencies(db)
+        traces = []
+        db.set_trace_callback(traces.append)
+        self.assertEqual(rpc.dependents(db, "one"), ["two", "three", "late"])
+        db.set_trace_callback(None)
+        sql = next(s for s in traces if "FROM job_dependencies" in s)
+        plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
+        self.assertIn("SEARCH d", plan)
+        self.assertNotIn("SCAN", plan)
+
     def test_plans(self):
         db = self.db
         store.index_active_runs(db)

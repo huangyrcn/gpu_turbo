@@ -71,6 +71,33 @@ def indexed(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone() is not None
 
 
+def index_dependencies(db):
+    """Index immutable job parents. Existing writers insert {} then save the job.
+    Capture new edges before reading old ones so online backfill needs no long
+    write lock. Readers stay on the prior query until the final commit.
+    """
+    if not indexed(db, "jobs_after") or meta(db, "dependency_index_v1"):
+        return
+    with transaction(db, True):
+        db.execute("""CREATE TABLE IF NOT EXISTS job_dependencies(
+                   parent TEXT, child TEXT, PRIMARY KEY(parent,child)) WITHOUT ROWID""")
+        for action, condition, suffix in (("INSERT", "NEW.data <> '{}'", "insert"),
+                                          ("UPDATE OF data", "OLD.data = '{}'", "save")):
+            db.execute("""CREATE TRIGGER IF NOT EXISTS dependencies_%s AFTER %s ON jobs
+                       WHEN %s BEGIN
+                         INSERT OR IGNORE INTO job_dependencies(parent,child)
+                         SELECT value,NEW.id FROM json_each(NEW.data,'$.after');
+                       END""" % (suffix, action, condition))
+    # End the read snapshot before acquiring the writer. Duplicate edges from
+    # simultaneous submissions (or an interrupted earlier attempt) are harmless.
+    edges = db.execute("SELECT p.value,j.id FROM jobs AS j INDEXED BY jobs_after "
+                       "CROSS JOIN json_each(j.data,'$.after') AS p WHERE "
+                       + HAS_PARENTS).fetchall()
+    with transaction(db, True):
+        db.executemany("INSERT OR IGNORE INTO job_dependencies VALUES (?,?)", edges)
+        put(db, "dependency_index_v1", True)
+
+
 def connect(home):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(str(home / "state.db"), timeout=30, isolation_level=None)
