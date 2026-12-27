@@ -105,7 +105,7 @@ def connect(home):
                 j.update(state="lost", reason="reboot")
                 save(db, j)
                 event(db, host, "job.finished", j, dict(run=rid, state="lost", reason="reboot"), now)
-            db.execute("DELETE FROM meta WHERE key IN ('raw','overcommitted','shutdown','day_sample')")
+            db.execute("DELETE FROM meta WHERE key IN ('raw','overcommitted','shutdown','day_sample','gpu_share_state')")
             put(db, "boot_id", boot)
     return db
 

@@ -1,4 +1,4 @@
-# GPU Turbo 0.3.3 的终端与会话接入
+# GPU Turbo 0.3.4 的终端与会话接入
 
 Claude Code、Codex 和 Antigravity 均通过同一套 `gtb` 命令工作。日常操作见 [README](../README.md)，请求与管理边界见 [设计说明](DESIGN.md) §8–10。下面的接入说明针对 0.3.0 工作站客户端，不表示任何节点已经升级。
 

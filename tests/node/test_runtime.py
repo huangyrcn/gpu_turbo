@@ -1395,6 +1395,27 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("history", snap["share_shadow"])
         self.assertNotIn("single", json.dumps(snap["share_shadow"]))
 
+    def test_peak_without_card_cap(self):
+        self.gpus([4096], apps="GPU-0, 9999999, 4096")
+        atomic(self.home / "local.json", dict(gpu_cap_share=dict(ours=1, others=1, peak=True, steady_s=1)))
+        self.ensure_online()
+        self.submit(self.spec("uncapped", "sleep 30", res=dict(gpus=[1, 1], vram_mib=1024, cpus=1)))
+        self.reaches("uncapped", "running")
+        p = self.call("status")["policy"]
+        self.assertNotIn("gpu_cap", p)
+        self.assertTrue(p["gpu_cap_share"]["peak"])
+
+    def test_peak_window_dispatch_and_local_policy(self):
+        self.gpus([4096], apps="GPU-0, 9999999, 4096")
+        atomic(self.home / "local.json", dict(gpu_cap=1, gpu_cap_share=dict(peak=True, steady_s=1)))
+        self.ensure_online()
+        self.submit(self.spec("single", "sleep 30", res=dict(gpus=[1, 1], vram_mib=1024, cpus=1)))
+        self.reaches("single", "running")
+        snap = self.call("status")
+        self.assertIn("GPU-0", snap["policy"]["gpu_share_state"]["peaks"])
+        self.assertNotIn("share_shadow", snap)
+        self.assertNotIn("gpu_cap_share", read_json(self.home / "policy.json"))
+
     def test_local_share_settings_and_state(self):
         self.gpus([4096, 4096], apps="GPU-0, 9999999, 4096\nGPU-1, 9999998, 4096")
         self.ensure_online()
@@ -1418,7 +1439,8 @@ class RuntimeTests(unittest.TestCase):
         for bad in (dict(gpu_cap_share={}), dict(gpu_cap=1, gpu_cap_share=[1]),
                     dict(gpu_cap=1, gpu_cap_share=dict(ours=20)), dict(gpu_cap=1, gpu_cap_share=dict(others=0)),
                     dict(gpu_cap=1, gpu_cap_share=dict(steady_s="1")), dict(gpu_cap=1, gpu_cap_share=dict(more=1)),
-                    dict(gpu_cap=1, gpu_cap_share=dict(shadow=1))):
+                    dict(gpu_cap=1, gpu_cap_share=dict(shadow=1)), dict(gpu_cap=1, gpu_cap_share=dict(peak=1)),
+                    dict(gpu_cap=1, gpu_cap_share=dict(peak=True, shadow=True))):
             atomic(self.home / "local.json", bad)
             p = store.effective(self.db, self.home)
             self.assertEqual((p["gpu_cap"], p["local_error"]), (0, "invalid gpu_cap_share"))

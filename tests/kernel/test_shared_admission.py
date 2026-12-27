@@ -90,3 +90,63 @@ class SharedAdmission(unittest.TestCase):
         self.assertEqual(card["sched_free_mib"], free)
         self.assertTrue(candidates(job("b", free), [card], {}, sim.policy, 61))
         self.assertFalse(candidates(job("c", free + 1), [card], {}, sim.policy, 61))
+
+
+class RollingPeak(unittest.TestCase):
+    def setUp(self):
+        self.sim = Simulator(policy=dict(gpu_cap=1, foreign_headroom_mib=4608,
+                                         gpu_cap_share=dict(ours=1., others=1., steady_s=120, peak=True)),
+                             external={0: [15000]})
+        self.p = self.sim.policy
+        self.card, = self.sim.snapshot()["gpus"]
+
+    def sample(self, ts, used=15000, residual=0, pid=1, healthy=True):
+        c = dict(self.card, used_mib=used, free_mib=24576 - 192 - used,
+                 external_mib=used, external=[dict(pid=pid, used_mib=used-residual)], healthy=healthy)
+        self.p["gpu_share_state"] = watch_others([c], self.p, self.p.get("gpu_share_state", {}), ts)
+        return mark_capped([c], self.p)[0]
+
+    def test_transient_mismatch_blocks_only_current_tick_and_charges_peak(self):
+        self.sample(0)
+        self.sample(80, 12000)
+        self.assertEqual(self.sample(120, 16000, 1800)["sched_free_mib"], 0)
+        c = self.sample(130, 12000)
+        self.assertEqual(c["sched_free_mib"], 24576 - 192 - 16000 - 5120)
+        self.assertTrue(candidates(job("small", 1260), [c], {}, self.p, 130))
+        self.assertFalse(candidates(job("large", 3500), [c], {}, self.p, 130))
+        self.assertEqual(self.sample(240, 12000)["sched_free_mib"], c["sched_free_mib"])
+        self.assertEqual(self.sample(241, 12000)["sched_free_mib"], c["sched_free_mib"] + 4000)
+
+    def test_accounting_timeout_fault_gap_and_clock(self):
+        self.sample(0)
+        self.sample(90)
+        self.sample(115, residual=900)
+        self.assertFalse(self.sample(151, residual=900)["sched_free_mib"])
+        self.assertFalse(self.sample(152)["sched_free_mib"])
+        self.assertGreater(self.sample(272)["sched_free_mib"], 0)
+        self.assertFalse(self.sample(273, healthy=False)["healthy"])
+        self.assertFalse(self.sample(274)["sched_free_mib"])
+        self.assertFalse(self.sample(395)["sched_free_mib"])
+        self.assertFalse(self.sample(300)["sched_free_mib"])
+
+    def test_new_process_ramp_and_growth_hold(self):
+        self.sample(0)
+        self.assertFalse(self.sample(120, pid=2)["sched_free_mib"])
+        self.assertFalse(self.sample(179, pid=2)["sched_free_mib"])
+        self.assertGreater(self.sample(180, 15900, pid=2)["sched_free_mib"], 0)
+        self.assertFalse(self.sample(181, 16500, pid=2)["sched_free_mib"])
+        self.assertGreater(self.sample(211, 16500, pid=2)["sched_free_mib"], 0)
+
+    def test_own_reservation_is_charged_once_and_new_grants_stagger(self):
+        self.sim.external[120] = [12000]
+        self.sim.step(0)
+        self.sim.step(60)
+        for name in "abc":
+            self.sim.submit(job(name, 2000), duration=500, curve=(750,))
+        self.sim.step(120)
+        self.assertEqual(self.sim.started, ["a"])
+        self.sim.step(121)
+        self.assertEqual(self.sim.started, ["a", "b"])
+        result = self.sim.step(122)
+        self.assertIn("external peak 15000 MiB, 264 MiB free", result["queue"]["c"]["blocked_reason"])
+        self.assertEqual(mark_capped(self.sim.snapshot()["gpus"], self.p)[0]["sched_free_mib"], 264)

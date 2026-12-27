@@ -1,6 +1,7 @@
 import math
 from typing import NamedTuple, Optional
 
+from . import peak
 from .capacity import cgroup_room, margin
 from .lifecycle import restore_whole, update_lease
 
@@ -52,6 +53,8 @@ def unattributed(card, policy):
 
 def watch_others(cards, policy, state, now):
     """Advance the `gpu_cap_share` state by one tick: since when other users' memory on a card is steady."""
+    if policy["gpu_cap_share"].get("peak"):
+        return peak.observe(cards, policy, state, now)
     # A busy host may take minutes over one tick; only a gap that hides most of the wait starts it anew.
     gap = now - state.get("ts", now)
     if gap < 0 or gap > max(2 * SETTLE_S, policy["gpu_cap_share"]["steady_s"] / 2):
@@ -89,7 +92,7 @@ def share_room(card, policy, limits):
                 100 * card["external_mib"] / total, round(100 * share["others"]))
         state = policy.get("gpu_share_state") or {}
         level = state.get("steady", {}).get(card["uuid"])
-        if (level is None or state["ts"] - level[1] < share["steady_s"]
+        if not share.get("peak") and (level is None or state["ts"] - level[1] < share["steady_s"]
                 or abs(others_mib(card) - level[0]) > STEADY * total):
             return 0, "memory of others changed within %d min" % (share["steady_s"] // 60)
     if any(not lease["observed_mib"] for lease in card["leases"]):
@@ -98,6 +101,10 @@ def share_room(card, policy, limits):
         return math.inf, None
     ours = sum(max(lease["reserved_mib"], lease["observed_mib"]) for lease in card["leases"])
     room = max(0, int(share["ours"] * total) - ours)
+    if share.get("peak"):
+        budget, reason = peak.allowance(card, state, share["steady_s"], ours, margin(card, policy))
+        if budget <= room:
+            return budget, reason
     return room, "beside others gtb holds up to %d MiB, %d left" % (share["ours"] * total, room)
 
 
